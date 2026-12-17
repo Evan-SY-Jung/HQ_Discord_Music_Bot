@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 from typing import TYPE_CHECKING
 
 import discord
@@ -11,11 +12,13 @@ from discord import app_commands
 from discord.ext import commands
 
 from .. import ui
-from ..models import LoopMode, Track
+from ..models import LoopMode, Track, format_duration
 from ..player import GuildPlayer, humans_in
 from ..quality import PlaybackPlan
 from ..sources import SourceError
+from ..sources.resolver import Resolved
 from ..sources.routes import ROUTE_LABELS
+from ..store import Playlist, PlaylistError
 
 if TYPE_CHECKING:
     from ..bot import HQBot
@@ -88,14 +91,10 @@ class Music(commands.Cog):
             raise SourceError(f"{player.channel.mention} 채널에 들어와 있어야 조작할 수 있습니다.")
         return player
 
-    async def request_play(
-        self,
-        guild: discord.Guild,
-        member: discord.Member,
-        query: str,
-        text_channel_id: int | None,
-    ) -> discord.Embed:
-        """검색어/링크를 대기열에 넣고 결과 카드를 돌려준다. 슬래시 명령어와 노래 채널이 함께 쓴다."""
+    def check_voice(
+        self, guild: discord.Guild, member: discord.Member
+    ) -> tuple[discord.VoiceChannel | discord.StageChannel, bool]:
+        """신청한 사람이 재생을 요청할 수 있는 상태인지 확인하고 (들어갈 채널, 봇을 옮겨야 하는지)를 돌려준다."""
         if member.voice is None or member.voice.channel is None:
             raise SourceError("먼저 음성 채널에 들어가 주세요.")
         channel = member.voice.channel
@@ -107,22 +106,90 @@ class Music(commands.Cog):
         needs_move = bool(player and player.channel and player.channel != channel)
         if needs_move and player.is_playing and humans_in(player.channel) > 0:  # type: ignore[union-attr]
             raise SourceError(f"지금 {player.channel.mention} 채널에서 사용 중입니다.")  # type: ignore[union-attr]
+        return channel, needs_move  # type: ignore[return-value]
 
-        assert self.bot.resolver is not None
-        resolved = await self.bot.resolver.resolve(query)
-        for track in resolved.tracks:
+    async def enqueue(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        resolved: Resolved,
+        text_channel_id: int | None,
+        *,
+        shuffle: bool = False,
+    ) -> discord.Embed:
+        """이미 정해진 곡 목록을 대기열에 넣는다(검색 결과 선택, 플레이리스트 불러오기, 최근 곡)."""
+        channel, needs_move = self.check_voice(guild, member)
+        tracks = list(resolved.tracks)
+        if shuffle:
+            random.shuffle(tracks)
+        for track in tracks:
             track.requester_id = member.id
             track.requester_name = member.display_name
 
+        player = self.bot.players.get(guild.id)
         if needs_move and player and player.voice and player.voice.is_connected():
             await player.voice.move_to(channel)
         player = await self.bot.players.ensure(guild, channel, text_channel_id)
 
         starts_now = player.current is None and not player.queue
-        added = player.add(resolved.tracks)
+        added = player.add(tracks)
         if added == 0:
             raise SourceError("대기열이 가득 찼습니다.")
         return ui.added_embed(resolved, added, len(player.queue), starts_now)
+
+    async def request_play(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        query: str,
+        text_channel_id: int | None,
+    ) -> discord.Embed:
+        """검색어/링크를 대기열에 넣고 결과 카드를 돌려준다. 슬래시 명령어와 노래 채널이 함께 쓴다."""
+        self.check_voice(guild, member)  # 검색하기 전에 먼저 확인해 헛수고를 줄인다
+        assert self.bot.resolver is not None
+        resolved = await self.bot.resolver.resolve(query)
+        return await self.enqueue(guild, member, resolved, text_channel_id)
+
+    # ------------------------------------------------------------ playlists
+
+    @staticmethod
+    def can_manage(member: discord.Member) -> bool:
+        return member.guild_permissions.manage_guild
+
+    def save_playlist(self, guild: discord.Guild, member: discord.Member, name: str) -> tuple[Playlist, bool]:
+        """지금 곡과 대기열을 플레이리스트로 저장한다."""
+        player = self.bot.players.get(guild.id)
+        tracks = ([player.current] if player and player.current else []) + (list(player.queue) if player else [])
+        if not tracks:
+            raise PlaylistError("저장할 곡이 없습니다. 노래를 틀어 놓은 상태에서 저장해 주세요.")
+        return self.bot.store.save_playlist(
+            guild.id, member.id, member.display_name, name, tracks, can_manage=self.can_manage(member)
+        )
+
+    async def load_playlist(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        playlist: Playlist,
+        text_channel_id: int | None,
+        *,
+        shuffle: bool = False,
+    ) -> discord.Embed:
+        tracks = self.bot.store.playlist_tracks(playlist.id)
+        if not tracks:
+            raise PlaylistError("플레이리스트가 비어 있습니다.")
+        return await self.enqueue(
+            guild, member, Resolved(tracks, title=playlist.name), text_channel_id, shuffle=shuffle
+        )
+
+    async def _playlist_names(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        playlists = self.bot.store.list_playlists(interaction.guild_id)  # type: ignore[arg-type]
+        needle = current.strip().lower()
+        return [
+            app_commands.Choice(name=f"{p.name} ({p.track_count}곡)"[:100], value=p.name)
+            for p in playlists
+            if needle in p.name.lower()
+        ][:25]
 
     async def _reply(self, interaction: discord.Interaction, embed: discord.Embed, *, ephemeral: bool = False) -> None:
         if interaction.response.is_done():
@@ -138,7 +205,7 @@ class Music(commands.Cog):
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ) -> None:
         original = getattr(error, "original", error)
-        if isinstance(original, SourceError):
+        if isinstance(original, (SourceError, PlaylistError)):
             message = str(original)
         elif isinstance(error, app_commands.MissingPermissions):
             message = "이 명령어를 쓸 권한이 없습니다."
@@ -284,6 +351,76 @@ class Music(commands.Cog):
             ephemeral=self._quiet(interaction),
         )
 
+    @app_commands.command(name="이전", description="바로 전에 재생한 곡으로 돌아갑니다.")
+    @app_commands.guild_only()
+    async def previous(self, interaction: discord.Interaction) -> None:
+        player = self.controllable_player(interaction.guild, interaction.user)  # type: ignore[arg-type]
+        if not player.previous():
+            raise SourceError("이전에 재생한 곡이 없습니다.")
+        await self._reply(interaction, ui.info_embed("⏮ 이전 곡으로 돌아갑니다."), ephemeral=self._quiet(interaction))
+
+    @app_commands.command(name="구간이동", description="지금 곡의 재생 위치를 옮깁니다.")
+    @app_commands.rename(when="시간")
+    @app_commands.describe(when="옮길 위치. 예: 1:30 또는 90(초)")
+    @app_commands.guild_only()
+    async def seek(self, interaction: discord.Interaction, when: str) -> None:
+        player = self.controllable_player(interaction.guild, interaction.user)  # type: ignore[arg-type]
+        seconds = ui.parse_time(when)
+        if seconds is None:
+            raise SourceError("시간은 `1:30` 이나 `90` 처럼 입력해 주세요.")
+        if not player.seek(seconds):
+            raise SourceError("지금은 구간을 옮길 수 없습니다.")
+        await self._reply(
+            interaction, ui.info_embed(f"⏩ **{format_duration(seconds)}** 위치로 옮겼습니다."),
+            ephemeral=self._quiet(interaction),
+        )
+
+    @app_commands.command(name="플리저장", description="지금 곡과 대기열을 플레이리스트로 저장합니다.")
+    @app_commands.rename(name="이름")
+    @app_commands.describe(name="플레이리스트 이름. 내가 만든 같은 이름이 있으면 덮어씁니다.")
+    @app_commands.guild_only()
+    async def playlist_save(self, interaction: discord.Interaction, name: app_commands.Range[str, 1, 40]) -> None:
+        playlist, replaced = self.save_playlist(interaction.guild, interaction.user, name)  # type: ignore[arg-type]
+        await self._reply(interaction, ui.playlist_saved_embed(playlist, replaced), ephemeral=self._quiet(interaction))
+
+    @app_commands.command(name="플리불러오기", description="저장한 플레이리스트를 대기열에 넣습니다.")
+    @app_commands.rename(name="이름", shuffle="섞기")
+    @app_commands.describe(name="불러올 플레이리스트", shuffle="순서를 섞어서 넣을지")
+    @app_commands.autocomplete(name=_playlist_names)
+    @app_commands.guild_only()
+    async def playlist_load(self, interaction: discord.Interaction, name: str, shuffle: bool = False) -> None:
+        playlist = self.bot.store.get_playlist(interaction.guild_id, name)  # type: ignore[arg-type]
+        if playlist is None:
+            raise PlaylistError(f"'{name}' 플레이리스트를 찾을 수 없습니다. `/플리목록` 으로 확인해 주세요.")
+        await interaction.response.defer(ephemeral=self._quiet(interaction))
+        embed = await self.load_playlist(
+            interaction.guild, interaction.user, playlist, interaction.channel_id, shuffle=shuffle  # type: ignore[arg-type]
+        )
+        await interaction.followup.send(embed=embed)
+
+    @app_commands.command(name="플리목록", description="이 서버에 저장된 플레이리스트를 보여줍니다.")
+    @app_commands.guild_only()
+    async def playlist_list(self, interaction: discord.Interaction) -> None:
+        playlists = self.bot.store.list_playlists(interaction.guild_id)  # type: ignore[arg-type]
+        await self._reply(interaction, ui.playlist_list_embed(playlists), ephemeral=self._quiet(interaction))
+
+    @app_commands.command(name="플리삭제", description="저장한 플레이리스트를 지웁니다. (만든 사람이나 서버 관리자)")
+    @app_commands.rename(name="이름")
+    @app_commands.autocomplete(name=_playlist_names)
+    @app_commands.guild_only()
+    async def playlist_delete(self, interaction: discord.Interaction, name: str) -> None:
+        guild_id: int = interaction.guild_id  # type: ignore[assignment]
+        member: discord.Member = interaction.user  # type: ignore[assignment]
+        playlist = self.bot.store.get_playlist(guild_id, name)
+        if playlist is None:
+            raise PlaylistError(f"'{name}' 플레이리스트를 찾을 수 없습니다.")
+        self.bot.store.delete_playlist(guild_id, playlist.id, member.id, can_manage=self.can_manage(member))
+        await self._reply(
+            interaction,
+            ui.info_embed(f"🗑 **{discord.utils.escape_markdown(playlist.name)}** 플레이리스트를 지웠습니다."),
+            ephemeral=self._quiet(interaction),
+        )
+
     @app_commands.command(name="음질", description="채널 비트레이트와 지금 곡의 음질 처리 방식을 보여줍니다.")
     @app_commands.guild_only()
     async def quality(self, interaction: discord.Interaction) -> None:
@@ -361,6 +498,7 @@ class Music(commands.Cog):
 
     @commands.Cog.listener()
     async def on_hq_track_start(self, player: GuildPlayer, track: Track, plan: PlaybackPlan) -> None:
+        self.bot.store.add_recent(player.guild.id, track)
         if self.bot.store.get_panel(player.guild.id) is not None:
             return  # 노래 채널의 패널이 대신 보여준다
         channel = self._announce_channel(player)

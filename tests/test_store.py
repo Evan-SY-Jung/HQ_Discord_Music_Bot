@@ -22,3 +22,87 @@ def test_panel_and_autoplay_roundtrip(tmp_path):
     assert reopened.get_autoplay(1) is True
     assert reopened.panel_channel_ids() == {300}
     reopened.close()
+
+
+# ---------------------------------------------------------------- 플레이리스트 · 최근 곡
+
+import pytest  # noqa: E402
+
+from hqbot.models import Track  # noqa: E402
+from hqbot.store import PlaylistError  # noqa: E402
+
+
+def tracks(count: int, start: int = 1) -> list[Track]:
+    return [
+        Track(title=f"곡{n}", artist="가수", duration=100 + n, video_id=f"v{n}", thumbnail=f"https://img/{n}")
+        for n in range(start, start + count)
+    ]
+
+
+def test_playlist_is_saved_listed_and_loaded_in_order(tmp_path):
+    path = tmp_path / "bot.sqlite3"
+    store = Store(path)
+    playlist, replaced = store.save_playlist(1, 42, "에반", "  출근길   노래 ", tracks(3))
+    assert not replaced and playlist.name == "출근길 노래"  # 이름의 공백은 정리된다
+    assert playlist.track_count == 3 and playlist.total_seconds == 101 + 102 + 103
+    assert playlist.owner_id == 42 and playlist.owner_name == "에반"
+    store.close()
+
+    store = Store(path)  # 재시작해도 남아 있다
+    assert [p.name for p in store.list_playlists(1)] == ["출근길 노래"]
+    assert store.list_playlists(2) == []  # 다른 서버에는 보이지 않는다
+    loaded = store.playlist_tracks(playlist.id)
+    assert [t.title for t in loaded] == ["곡1", "곡2", "곡3"]
+    assert loaded[0].video_id == "v1" and loaded[0].artist == "가수" and loaded[0].thumbnail == "https://img/1"
+    assert store.get_playlist(1, "출근길 노래").id == playlist.id
+    assert store.get_playlist_by_id(2, playlist.id) is None
+    store.close()
+
+
+def test_only_the_owner_or_a_manager_can_overwrite_or_delete(tmp_path):
+    store = Store(tmp_path / "bot.sqlite3")
+    playlist, _ = store.save_playlist(1, 42, "에반", "플리", tracks(3))
+
+    with pytest.raises(PlaylistError, match="덮어쓸 수 없습니다"):
+        store.save_playlist(1, 7, "다른 사람", "플리", tracks(1))
+    assert store.get_playlist(1, "플리").track_count == 3
+
+    again, replaced = store.save_playlist(1, 42, "에반", "플리", tracks(2, start=10))
+    assert replaced and again.id == playlist.id and again.track_count == 2
+    assert [t.title for t in store.playlist_tracks(playlist.id)] == ["곡10", "곡11"]
+
+    managed, replaced = store.save_playlist(1, 7, "관리자", "플리", tracks(1), can_manage=True)
+    assert replaced and managed.owner_id == 42  # 관리자가 고쳐도 만든 사람은 그대로
+
+    with pytest.raises(PlaylistError, match="만든 사람"):
+        store.delete_playlist(1, playlist.id, 7)
+    assert store.delete_playlist(1, playlist.id, 42).name == "플리"
+    assert store.list_playlists(1) == [] and store.playlist_tracks(playlist.id) == []
+    with pytest.raises(PlaylistError, match="찾을 수 없습니다"):
+        store.delete_playlist(1, playlist.id, 42)
+    store.close()
+
+
+def test_playlist_input_is_validated(tmp_path):
+    store = Store(tmp_path / "bot.sqlite3")
+    with pytest.raises(PlaylistError, match="이름"):
+        store.save_playlist(1, 42, "에반", "   ", tracks(1))
+    with pytest.raises(PlaylistError, match="자까지"):
+        store.save_playlist(1, 42, "에반", "가" * 41, tracks(1))
+    with pytest.raises(PlaylistError, match="저장할 곡"):
+        store.save_playlist(1, 42, "에반", "빈 플리", [])
+    store.close()
+
+
+def test_recent_tracks_keep_the_latest_25_without_duplicates(tmp_path):
+    store = Store(tmp_path / "bot.sqlite3")
+    for track in tracks(30):
+        store.add_recent(1, track)
+    store.add_recent(1, tracks(1, start=10)[0])  # 다시 들은 곡은 맨 위로
+    store.add_recent(1, Track(title="주소 없는 곡"))  # 다시 틀 수 없는 곡은 남기지 않는다
+    recent = store.recent(1)
+    assert len(recent) == 25 and recent[0].title == "곡10"
+    assert len({t.video_id for t in recent}) == 25
+    assert "곡1" not in [t.title for t in recent]  # 오래된 곡은 밀려난다
+    assert store.recent(2) == []
+    store.close()

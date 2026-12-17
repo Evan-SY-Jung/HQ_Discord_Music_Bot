@@ -408,3 +408,94 @@ async def test_a_song_added_during_playback_is_prepared_right_away(env):
     await asyncio.sleep(0.1)
     assert len(env.bot.youtube.calls) == 2
     await player.close()
+
+
+# ---------------------------------------------------------------- 이전 곡 · 구간 이동 · 바로 재생
+
+
+def long_song(n: int) -> Track:
+    return Track(title=f"곡{n}", video_id=f"id{n:09d}", duration=200)
+
+
+async def test_position_follows_playback_and_stops_while_paused(env):
+    voice = FakeVoice(hold=True)
+    player = make_player(env, voice)
+    assert player.position is None
+    player.add([long_song(1)])
+    player.start()
+    await settle(player, 1)
+    first = player.position
+    assert first is not None and 0 <= first < 1
+    await asyncio.sleep(0.15)
+    assert player.position > first
+
+    assert player.pause()
+    frozen = player.position
+    await asyncio.sleep(0.15)
+    assert player.position == pytest.approx(frozen, abs=0.01)  # 일시정지 중에는 시간이 가지 않는다
+    assert player.resume()
+    await asyncio.sleep(0.1)
+    assert player.position > frozen
+    await player.close()
+
+
+async def test_seek_restarts_the_same_track_at_the_new_position(env):
+    voice = FakeVoice(hold=True)
+    player = make_player(env, voice)
+    player.add([long_song(1), long_song(2)])
+    player.start()
+    await settle(player, 1)
+
+    assert player.seek(90)
+    await settle(player, 2)
+    assert voice.played == [url(1), url(1)]  # 다음 곡으로 넘어가지 않고 같은 곡을 다시 연다
+    assert player.current.title == "곡1" and len(player.queue) == 1
+    assert 90 <= player.position < 92
+    assert len([e for e in env.events if e[0] == "hq_track_start"]) == 1  # 곡 시작 안내는 한 번만
+
+    assert player.seek(10_000)  # 곡 길이를 넘기면 끝 바로 앞으로
+    await settle(player, 3)
+    assert 199 <= player.position <= 200
+    await player.close()
+
+
+async def test_seek_is_refused_when_nothing_plays(env):
+    player = make_player(env)
+    assert player.seek(10) is False
+
+
+async def test_previous_goes_back_and_keeps_the_interrupted_track(env):
+    voice = FakeVoice(hold=True)
+    player = make_player(env, voice)
+    assert player.previous() is False  # 아직 들은 곡이 없다
+    player.add([long_song(1), long_song(2), long_song(3)])
+    player.start()
+    await settle(player, 1)
+    assert player.skip()
+    await settle(player, 2)
+    assert [t.title for t in player.history] == ["곡1"]
+
+    assert player.previous()
+    await settle(player, 3)
+    assert voice.played == [url(1), url(2), url(1)]
+    assert [t.title for t in player.queue] == ["곡2", "곡3"]  # 듣던 곡은 바로 다음 차례로 돌아간다
+    assert player.history == []
+    await player.close()
+
+
+async def test_play_now_jumps_to_a_queued_track_and_clear_empties_the_queue(env):
+    voice = FakeVoice(hold=True)
+    player = make_player(env, voice)
+    player.add([long_song(n) for n in range(1, 5)])
+    player.start()
+    await settle(player, 1)
+
+    assert player.play_now(99) is None
+    assert player.play_now(3).title == "곡4"
+    await settle(player, 2)
+    assert voice.played[-1] == url(4)
+    assert [t.title for t in player.queue] == ["곡2", "곡3"]
+
+    assert player.clear_queue() == 2
+    assert player.queue == [] and player.current.title == "곡4"  # 지금 곡은 계속 재생된다
+    await player.close()

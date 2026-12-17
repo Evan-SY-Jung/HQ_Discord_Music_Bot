@@ -90,9 +90,11 @@ def _header_blob(headers: dict[str, str]) -> str:
     return "".join(f"{key}: {value}\r\n" for key, value in headers.items())
 
 
-def ffmpeg_before_options(info: StreamInfo, proxy: str | None = None) -> str:
-    """``-i`` 앞에 들어가는 입력 옵션(재접속, 요청 헤더, 프록시)."""
+def ffmpeg_before_options(info: StreamInfo, proxy: str | None = None, start: float = 0.0) -> str:
+    """``-i`` 앞에 들어가는 입력 옵션(재접속, 요청 헤더, 프록시, 시작 위치)."""
     args: list[str] = ["-nostdin"]
+    if start > 0:
+        args += ["-ss", f"{start:.3f}"]  # 구간 이동: 이 위치부터 읽는다
     if info.url.startswith(("http://", "https://")):
         if proxy:
             # 스트림 주소는 추출할 때 쓴 IP에서만 열리므로 같은 프록시로 받아야 한다.
@@ -137,7 +139,9 @@ def ffmpeg_options(plan: PlaybackPlan) -> str:
     return shlex.join(args)
 
 
-def ffmpeg_kwargs(info: StreamInfo, plan: PlaybackPlan, proxy: str | None = None) -> dict:
+def ffmpeg_kwargs(
+    info: StreamInfo, plan: PlaybackPlan, proxy: str | None = None, start: float = 0.0
+) -> dict:
     """``discord.FFmpegOpusAudio`` 에 그대로 넘길 인자.
 
     주의: discord.py 의 ``codec`` 인자는 "입력의 코덱"을 뜻한다. ``opus``/``libopus``/``copy`` 를
@@ -146,6 +150,6 @@ def ffmpeg_kwargs(info: StreamInfo, plan: PlaybackPlan, proxy: str | None = None
     return {
         "codec": "copy" if plan.is_passthrough else None,
         "bitrate": plan.bitrate_kbps if not plan.is_passthrough else (plan.bitrate_kbps or 128),
-        "before_options": ffmpeg_before_options(info, proxy),
+        "before_options": ffmpeg_before_options(info, proxy, start),
         "options": ffmpeg_options(plan),
     }

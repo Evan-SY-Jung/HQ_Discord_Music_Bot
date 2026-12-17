@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 STREAM_CACHE_SECONDS = 30 * 60  # 유튜브 스트림 주소를 재사용하는 시간
 QUICK_FAIL_SECONDS = 3.0  # 이보다 빨리 끝나면 재생 실패로 본다
 MAX_CONSECUTIVE_FAILURES = 3
+HISTORY_LIMIT = 50
 VOICE_CONNECT_TIMEOUT = 30.0
 
 
@@ -45,8 +46,15 @@ class GuildPlayer:
         self.voice: discord.VoiceClient | None = None
         self.text_channel_id: int | None = None
 
+        self.history: list[Track] = []  # 이미 재생한 곡(이전 곡 버튼용), 최근 것이 뒤
         self._recent_ids: deque[str] = deque(maxlen=100)
         self._last_played: Track | None = None
+        self._going_back = False
+        self._seek_to: float | None = None
+        # 재생 위치 계산용: ffmpeg 를 시작한 위치 + 그 뒤로 실제 재생된 시간
+        self._position_base = 0.0
+        self._position_accum = 0.0
+        self._position_resumed: float | None = None
         self._wake = asyncio.Event()
         self._finished = asyncio.Event()
         self._skip_requested = False
@@ -116,6 +124,9 @@ class GuildPlayer:
     def pause(self) -> bool:
         if self.voice and self.voice.is_playing():
             self.voice.pause()
+            if self._position_resumed is not None:
+                self._position_accum += time.monotonic() - self._position_resumed
+                self._position_resumed = None
             self._notify()
             return True
         return False
@@ -123,9 +134,72 @@ class GuildPlayer:
     def resume(self) -> bool:
         if self.voice and self.voice.is_paused():
             self.voice.resume()
+            self._position_resumed = time.monotonic()
             self._notify()
             return True
         return False
+
+    @property
+    def position(self) -> float | None:
+        """지금 재생 중인 위치(초). 재생 중인 곡이 없거나 아직 불러오는 중이면 None."""
+        if self.current is None or self.current_plan is None:
+            return None
+        elapsed = self._position_accum
+        if self._position_resumed is not None:
+            elapsed += time.monotonic() - self._position_resumed
+        position = self._position_base + elapsed
+        if self.current.duration:
+            position = min(position, float(self.current.duration))
+        return max(0.0, position)
+
+    def seek(self, seconds: float) -> bool:
+        """지금 곡의 재생 위치를 옮긴다."""
+        if self.current is None or self.current_plan is None or not self.is_playing:
+            return False
+        if self.current_info is not None and self.current_info.is_live:
+            return False
+        if self.current.duration:
+            seconds = min(seconds, max(0.0, self.current.duration - 1))
+        self._seek_to = max(0.0, seconds)
+        self.voice.stop()  # type: ignore[union-attr]
+        return True
+
+    def previous(self) -> bool:
+        """이전 곡으로 돌아간다. 지금 곡은 대기열 맨 앞으로 되돌린다."""
+        if not self.history:
+            return False
+        previous = self.history.pop()
+        previous.extra.pop("retried", None)
+        if self.current is not None:
+            self.queue.insert(0, self.current)
+            self._going_back = True
+        self.queue.insert(0, previous)
+        if self.current is not None:
+            self.skip()
+        else:
+            self._wake.set()
+        self._notify()
+        return True
+
+    def play_now(self, position: int) -> Track | None:
+        """대기열의 곡(1부터 시작하는 번호)을 지금 바로 재생한다."""
+        if not 1 <= position <= len(self.queue):
+            return None
+        track = self.queue.pop(position - 1)
+        self.queue.insert(0, track)
+        if self.current is not None:
+            self.skip()
+        else:
+            self._wake.set()
+        self._notify()
+        return track
+
+    def clear_queue(self) -> int:
+        """기다리는 곡을 모두 뺀다(지금 곡은 계속 재생)."""
+        count = len(self.queue)
+        self.queue.clear()
+        self._notify()
+        return count
 
     def toggle_pause(self) -> bool | None:
         """일시정지면 True, 다시 재생이면 False, 재생 중인 곡이 없으면 None."""
@@ -285,7 +359,7 @@ class GuildPlayer:
             track.thumbnail = track.thumbnail or info.thumbnail
             return info
 
-    async def _prepare(self, track: Track) -> tuple[StreamInfo, PlaybackPlan, discord.AudioSource]:
+    async def _prepare(self, track: Track) -> tuple[StreamInfo, PlaybackPlan]:
         if self.voice is None or not self.voice.is_connected():
             raise SourceError("음성 채널에 연결되어 있지 않습니다.")
         info = await self._resolve(track)
@@ -294,9 +368,12 @@ class GuildPlayer:
             channel_bitrate_bps=self.voice.channel.bitrate,  # type: ignore[union-attr]
             max_kbps=self.bot.config.max_bitrate_kbps,
         )
+        return info, plan
+
+    @staticmethod
+    def _make_source(info: StreamInfo, plan: PlaybackPlan, start: float = 0.0) -> discord.AudioSource:
         # 스트리밍하는 경우 주소가 추출한 경로의 IP에 묶여 있으므로 같은 경로(프록시)로 받는다.
-        source = discord.FFmpegOpusAudio(info.url, **ffmpeg_kwargs(info, plan, info.proxy))
-        return info, plan, source
+        return discord.FFmpegOpusAudio(info.url, **ffmpeg_kwargs(info, plan, info.proxy, start))
 
     def _start_prefetch(self) -> None:
         """다음 곡을 미리 받아 두어 곡 사이의 기다림을 줄인다."""
@@ -323,10 +400,12 @@ class GuildPlayer:
         self.current_info = None
         self._skip_requested = False
         self._stop_requested = False
+        self._going_back = False
+        self._seek_to = None
         self._notify()
 
         try:
-            info, plan, source = await self._prepare(track)
+            info, plan = await self._prepare(track)
         except SourceError as exc:
             await self._on_failure(track, str(exc))
             return
@@ -336,46 +415,59 @@ class GuildPlayer:
             return
 
         if self._skip_requested or self.voice is None or not self.voice.is_connected():
-            source.cleanup()
             return
 
         self.current_info = info
         self.current_plan = plan
-        self._finished.clear()
-        self._after_error = None
         loop = asyncio.get_running_loop()
 
         def after(error: Exception | None) -> None:
             self._after_error = error
             loop.call_soon_threadsafe(self._finished.set)
 
-        started = time.monotonic()
-        try:
-            self.voice.play(source, after=after)
-        except discord.ClientException as exc:
-            source.cleanup()
-            await self._on_failure(track, f"재생을 시작하지 못했습니다: {exc}")
-            return
+        start_at = 0.0
+        announced = False
+        while True:
+            self._finished.clear()
+            self._after_error = None
+            self._position_base = start_at
+            self._position_accum = 0.0
+            self._position_resumed = time.monotonic()
+            started = time.monotonic()
+            try:
+                source = self._make_source(info, plan, start_at)
+                self.voice.play(source, after=after)
+            except Exception as exc:  # ffmpeg 를 못 찾았거나 연결이 끊긴 경우
+                await self._on_failure(track, f"재생을 시작하지 못했습니다: {exc}")
+                return
 
-        log.info(
-            "[%s] 재생: %s | %s (채널 %dkbps, 포맷 %s, 경로 %s%s)",
-            self.guild.name, track.display, plan.describe(), plan.channel_kbps, info.format_id, info.route,
-            ", 우회 소스" if info.degraded else "",
-        )
-        self.bot.dispatch("hq_track_start", self, track, plan)
-        self._notify()
-        self._start_prefetch()
+            if not announced:
+                announced = True
+                log.info(
+                    "[%s] 재생: %s | %s (채널 %dkbps, 포맷 %s, 경로 %s%s)",
+                    self.guild.name, track.display, plan.describe(), plan.channel_kbps, info.format_id,
+                    info.route, ", 우회 소스" if info.degraded else "",
+                )
+                self.bot.dispatch("hq_track_start", self, track, plan)
+                self._start_prefetch()
+            self._notify()
 
-        await self._finished.wait()
-        elapsed = time.monotonic() - started
+            await self._finished.wait()
+            elapsed = time.monotonic() - started
+
+            # 구간 이동: 같은 곡을 새 위치에서 다시 시작한다.
+            if self._seek_to is not None and not (self._skip_requested or self._stop_requested):
+                start_at, self._seek_to = self._seek_to, None
+                continue
+            break
 
         if track.video_id:
             self._recent_ids.append(track.video_id)
         self._last_played = track
 
         interrupted = self._skip_requested or self._stop_requested
-        # 원래 몇 초짜리인 짧은 곡은 금방 끝나는 것이 정상이다.
-        expected_longer = track.duration is None or track.duration > QUICK_FAIL_SECONDS * 2
+        # 원래 몇 초짜리인 짧은 곡은 금방 끝나는 것이 정상이다. 구간 이동으로 끝부분에서 시작한 경우도 같다.
+        expected_longer = start_at == 0 and (track.duration is None or track.duration > QUICK_FAIL_SECONDS * 2)
         failed_early = elapsed < QUICK_FAIL_SECONDS and expected_longer
         if not interrupted and (self._after_error or failed_early):
             track.extra.pop("stream", None)  # 만료된 주소일 수 있으니 다음엔 새로 받는다
@@ -403,9 +495,16 @@ class GuildPlayer:
         self._failures = 0
         track.extra.pop("retried", None)
         track.extra.pop("avoid_routes", None)
+        if self._going_back:
+            # 이전 곡으로 돌아가는 중: 지금 곡은 이미 대기열 맨 앞에 되돌려 놓았다.
+            self._going_back = False
+            return
+        self.history.append(track)
+        del self.history[:-HISTORY_LIMIT]
         if self._stop_requested:
             return
         if self.loop_mode is LoopMode.ONE and not self._skip_requested:
+            self.history.pop()  # 같은 곡을 반복할 때는 '이전 곡'으로 쌓지 않는다
             self.queue.insert(0, track)
         elif self.loop_mode is LoopMode.ALL:
             self.queue.append(track)
