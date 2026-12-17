@@ -97,6 +97,9 @@ class YouTube:
         self.cache = AudioCache(config.cache_dir, config.cache_max_mb * 1024 * 1024)
         self._premium_misses = 0
         self._premium_paused_until = 0.0
+        # 프리미엄 음원을 한 번이라도 받았으면 계정은 프리미엄이다. 그 뒤의 실패는 그 영상에
+        # 프리미엄 음원이 없는 것(일반 업로드, 커버 등)이므로 시도를 멈출 이유가 아니다.
+        self._premium_confirmed = False
 
     @property
     def premium_enabled(self) -> bool:
@@ -124,8 +127,10 @@ class YouTube:
                 extractor_retries=0,
             )
         except yt_dlp.utils.DownloadError as exc:
-            self._premium_misses += 1
             log.debug("프리미엄 음원 없음 (%s): %s", video_id, str(exc)[:120])
+            if self._premium_confirmed:
+                return None
+            self._premium_misses += 1
             if self._premium_misses >= PREMIUM_MISSES_BEFORE_PAUSE:
                 self._premium_paused_until = time.monotonic() + PREMIUM_PAUSE_SECONDS
                 self._premium_misses = 0
@@ -137,6 +142,7 @@ class YouTube:
         if not info or str(info.get("format_id")) not in PREMIUM_FORMAT_IDS:
             return None
         self._premium_misses = 0
+        self._premium_confirmed = True
         return info, route
 
     def _options(self, route: Route | None = None, **overrides: Any) -> dict[str, Any]:
@@ -189,7 +195,14 @@ class YouTube:
             raw = ydl.extract_info(target, download=False, process=False)
             if raw is None:
                 return None
-            return ydl.process_ie_result(raw, download=not self._should_stream(raw))
+            try:
+                return ydl.process_ie_result(raw, download=not self._should_stream(raw))
+            except yt_dlp.utils.DownloadError:
+                raise
+            except yt_dlp.utils.YoutubeDLError as exc:
+                # extract_info 와 달리 처리 단계의 오류(예: 요청한 포맷이 없음)는 DownloadError 로
+                # 감싸지지 않고 그대로 올라온다. 호출하는 쪽이 한 가지로 처리할 수 있게 맞춘다.
+                raise yt_dlp.utils.DownloadError(f"ERROR: {exc}") from exc
 
     def _extract(
         self, target: str, avoid: Iterable[str] = (), download: bool = False, **overrides: Any

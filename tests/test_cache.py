@@ -188,14 +188,20 @@ class PremiumYDL(DownloadingYDL):
     """유튜브 뮤직 클라이언트로 요청하면 프리미엄 계정에만 256kbps Opus(774)를 주는 상황."""
 
     account_is_premium = True
+    no_premium_version: set[str] = set()  # 유튜브 뮤직에 프리미엄 음원이 없는 영상(일반 업로드 등)
 
     def process_ie_result(self, raw, download=True):
         args = (self.opts.get("extractor_args") or {}).get("youtube") or {}
         if self.opts.get("format") == "774/141":
             self.calls.append("premium-request")
             assert args.get("player_client") == ["web_music"]
-            if not PremiumYDL.account_is_premium:
-                raise yt_dlp.utils.DownloadError("ERROR: [youtube] x: Requested format is not available")
+            if not PremiumYDL.account_is_premium or raw["id"] in PremiumYDL.no_premium_version:
+                # 실제 yt-dlp 도 처리 단계에서는 DownloadError 로 감싸지 않고 그대로 던진다.
+                raise yt_dlp.utils.ExtractorError(
+                    f"[youtube] {raw['id']}: Requested format is not available. "
+                    "Use --list-formats for a list of available formats",
+                    expected=True,
+                )
             info = dict(raw, url="https://rr1.googlevideo.example/hq", acodec="opus", abr=251.0, asr=48000, format_id="774")
             if download:
                 path = self.opts["outtmpl"]["default"] % {"id": raw["id"], "format_id": "774", "ext": "webm"}
@@ -216,6 +222,7 @@ def premium_youtube(config, monkeypatch, tmp_path):
     DownloadingYDL.download_error = None
     DownloadingYDL.raw = {"id": "abc123def45", "extractor_key": "Youtube", "title": "Song", "duration": 200}
     PremiumYDL.account_is_premium = True
+    PremiumYDL.no_premium_version = set()
     return YouTube(config)
 
 
@@ -231,9 +238,6 @@ def test_free_account_falls_back_to_the_normal_stream_and_stops_wasting_requests
     info = premium_youtube.fetch(URL)
     assert info.format_id == "251" and not info.degraded and info.premium_tried
 
-    def premium_requests() -> int:
-        return sum(call == "premium-request" for session in DownloadingYDL.sessions for call in session.calls)
-
     assert premium_requests() == 1
     for n in range(youtube_module.PREMIUM_MISSES_BEFORE_PAUSE):
         premium_youtube.fetch(f"https://www.youtube.com/watch?v=other{n:06d}")
@@ -242,6 +246,28 @@ def test_free_account_falls_back_to_the_normal_stream_and_stops_wasting_requests
     assert before == youtube_module.PREMIUM_MISSES_BEFORE_PAUSE
     premium_youtube.fetch("https://www.youtube.com/watch?v=another0001")
     assert premium_requests() == before
+
+
+def premium_requests() -> int:
+    return sum(call == "premium-request" for session in DownloadingYDL.sessions for call in session.calls)
+
+
+def test_videos_without_a_premium_version_play_the_normal_stream(premium_youtube, monkeypatch):
+    """팬 영상·커버처럼 유튜브 뮤직에 프리미엄 음원이 없는 영상도 일반 음원으로 재생된다."""
+    ids = [f"upload{n:05d}" for n in range(youtube_module.PREMIUM_MISSES_BEFORE_PAUSE + 2)]
+    PremiumYDL.no_premium_version = set(ids)
+
+    first = premium_youtube.fetch(URL)  # 이 계정이 프리미엄인 것을 확인
+    assert first.format_id == "774"
+    for video_id in ids:
+        monkeypatch.setitem(DownloadingYDL.raw, "id", video_id)
+        info = premium_youtube.fetch(f"https://www.youtube.com/watch?v={video_id}")
+        assert info.format_id == "251" and not info.degraded and info.premium_tried
+
+    # 프리미엄이 동작하는 계정이면, 프리미엄 음원이 없는 영상이 이어져도 프리미엄 시도를 멈추지 않는다.
+    assert premium_requests() == 1 + len(ids)
+    monkeypatch.setitem(DownloadingYDL.raw, "id", "musicsong01")
+    assert premium_youtube.fetch("https://www.youtube.com/watch?v=musicsong01").format_id == "774"
 
 
 def test_songs_stored_before_premium_was_enabled_are_fetched_again(youtube, config, tmp_path, monkeypatch):
