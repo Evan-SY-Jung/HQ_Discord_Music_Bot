@@ -1,0 +1,13 @@
+# 디스코드
+discord.py[voice]==2.7.1
+# discord.py 2.7.1 은 davey 0.2 의 바뀐 방식을 아직 따르지 않아, 0.2 를 쓰면
+# 재생 도중 들어온 사람에게 소리가 들리지 않는다(Rapptz/discord.py#10557).
+# discord.py 가 0.2 지원을 내놓으면 두 줄을 함께 올린다.
+davey>=0.1.7,<0.2.0
+
+# 음원
+yt-dlp[default]>=2026.12.12
+ytmusicapi>=1.12.4,<2
+
+aiohttp>=3.9
+python-dotenv>=1.0

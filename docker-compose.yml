@@ -1,0 +1,14 @@
+services:
+  bot:
+    build: .
+    container_name: hq-music-bot
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      # 노래 채널 설정(SQLite)과 쿠키 파일이 저장되는 폴더
+      - ./data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,96 @@
+"""환경 변수(.env)에서 읽어오는 봇 설정."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+# 디스코드 음성 채널 비트레이트의 최대치(부스트 레벨 3).
+DISCORD_MAX_KBPS = 384
+
+
+def _bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on", "y"}
+
+
+def _int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"환경 변수 {name} 값은 정수여야 합니다: {raw!r}") from exc
+
+
+def _str(name: str) -> str | None:
+    raw = os.getenv(name)
+    if raw is None:
+        return None
+    raw = raw.strip()
+    return raw or None
+
+
+@dataclass(frozen=True)
+class Config:
+    token: str
+    dev_guild_id: int | None
+    max_bitrate_kbps: int
+    auto_raise_channel_bitrate: bool
+    message_content_intent: bool
+    idle_timeout: int
+    max_playlist_tracks: int
+    max_queue_size: int
+    data_dir: Path
+    log_level: str
+    ytdlp_format: str
+    ytdlp_cookies_file: str | None
+    ytdlp_proxy: str | None
+    ytmusic_language: str
+
+    @classmethod
+    def from_env(cls, *, require_token: bool = True) -> "Config":
+        load_dotenv()
+        token = _str("DISCORD_TOKEN") or ""
+        if require_token and not token:
+            raise RuntimeError(
+                "DISCORD_TOKEN 이 설정되지 않았습니다. .env.example 을 .env 로 복사한 뒤 봇 토큰을 넣어주세요."
+            )
+
+        max_kbps = _int("MAX_BITRATE_KBPS", DISCORD_MAX_KBPS)
+        max_kbps = max(8, min(max_kbps, DISCORD_MAX_KBPS))
+
+        cookies = _str("YTDLP_COOKIES_FILE")
+        if cookies and not Path(cookies).is_file():
+            raise RuntimeError(f"YTDLP_COOKIES_FILE 경로에 파일이 없습니다: {cookies}")
+
+        proxy = _str("YTDLP_PROXY")
+        if proxy and not proxy.lower().startswith("http://"):
+            # 유튜브 스트림 주소는 추출한 IP에 묶여 있어 ffmpeg 도 같은 프록시를 거쳐야 하는데,
+            # ffmpeg 는 http:// 프록시만 쓸 수 있다.
+            raise RuntimeError("YTDLP_PROXY 는 http://사용자:비밀번호@주소:포트 형식의 HTTP 프록시만 지원합니다.")
+
+        dev_guild = _str("DEV_GUILD_ID")
+        return cls(
+            token=token,
+            dev_guild_id=int(dev_guild) if dev_guild else None,
+            max_bitrate_kbps=max_kbps,
+            auto_raise_channel_bitrate=_bool("AUTO_RAISE_CHANNEL_BITRATE", False),
+            message_content_intent=_bool("MESSAGE_CONTENT_INTENT", True),
+            idle_timeout=max(30, _int("IDLE_TIMEOUT_SECONDS", 300)),
+            max_playlist_tracks=max(1, _int("MAX_PLAYLIST_TRACKS", 500)),
+            max_queue_size=max(1, _int("MAX_QUEUE_SIZE", 1000)),
+            data_dir=Path(_str("DATA_DIR") or "data"),
+            log_level=(_str("LOG_LEVEL") or "INFO").upper(),
+            # Opus 원본이 있으면 그것을 우선(무변환 전달 가능), 없으면 가장 좋은 오디오.
+            ytdlp_format=_str("YTDLP_FORMAT") or "bestaudio[acodec=opus]/bestaudio/best",
+            ytdlp_cookies_file=cookies,
+            ytdlp_proxy=proxy,
+            ytmusic_language=_str("YTMUSIC_LANGUAGE") or "ko",
+        )

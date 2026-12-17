@@ -1,0 +1,163 @@
+"""임베드(메시지 카드) 만들기."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import discord
+
+from .models import LoopMode, Track, format_duration
+from .sources.resolver import Resolved
+
+if TYPE_CHECKING:
+    from .player import GuildPlayer
+
+ACCENT = 0x7C5CFF
+ERROR = 0xED4245
+MUTED = 0x2B2D31
+QUEUE_PAGE_SIZE = 10
+PANEL_QUEUE_PREVIEW = 5
+
+
+def _escape(text: str | None) -> str:
+    return discord.utils.escape_markdown(text or "")
+
+
+def track_line(track: Track, *, link: bool = True) -> str:
+    title = _escape(track.title)
+    if link and track.url:
+        title = f"[{title}]({track.url})"
+    parts = [title]
+    if track.artist:
+        parts.append(_escape(track.artist))
+    parts.append(format_duration(track.duration))
+    return " · ".join(parts)
+
+
+def _requester(track: Track) -> str | None:
+    if track.requester_id:
+        return f"<@{track.requester_id}>"
+    return track.requester_name
+
+
+def error_embed(message: str) -> discord.Embed:
+    return discord.Embed(description=f"⚠️ {message}", color=ERROR)
+
+
+def info_embed(message: str) -> discord.Embed:
+    return discord.Embed(description=message, color=ACCENT)
+
+
+def added_embed(resolved: Resolved, added: int, queue_length: int, starts_now: bool) -> discord.Embed:
+    if resolved.is_collection:
+        embed = discord.Embed(
+            title="플레이리스트 추가",
+            description=f"**{_escape(resolved.title)}** 에서 **{added}곡**을 대기열에 넣었습니다.",
+            color=ACCENT,
+        )
+        notes = []
+        if added < len(resolved.tracks):
+            notes.append("대기열이 가득 차 일부만 추가했습니다.")
+        elif resolved.truncated:
+            notes.append(f"한 번에 최대 {len(resolved.tracks)}곡까지 추가합니다.")
+        if resolved.tracks and resolved.tracks[0].origin == "spotify":
+            notes.append("스포티파이 곡은 유튜브 뮤직에서 같은 곡을 찾아 재생합니다.")
+        if notes:
+            embed.set_footer(text=" ".join(notes))
+        return embed
+
+    track = resolved.tracks[0]
+    embed = discord.Embed(
+        title="바로 재생" if starts_now else "대기열에 추가",
+        description=track_line(track),
+        color=ACCENT,
+    )
+    if not starts_now:
+        embed.set_footer(text=f"대기열 {queue_length}번째")
+    if track.thumbnail:
+        embed.set_thumbnail(url=track.thumbnail)
+    return embed
+
+
+def quality_hint(player: "GuildPlayer") -> str | None:
+    """채널 비트레이트가 서버 한도보다 낮을 때 보여줄 안내."""
+    channel = player.channel
+    if channel is None:
+        return None
+    limit = int(player.guild.bitrate_limit)
+    if channel.bitrate < limit:
+        return (
+            f"이 채널은 {channel.bitrate // 1000}kbps 로 설정되어 있습니다. "
+            f"서버 한도는 {limit // 1000}kbps 입니다. `/음질` 에서 올릴 수 있습니다."
+        )
+    return None
+
+
+def now_playing_embed(player: "GuildPlayer | None", *, autoplay: bool = False, panel: bool = False) -> discord.Embed:
+    """지금 재생 중인 곡 카드. 노래 채널의 패널과 일반 알림에 함께 쓴다."""
+    track = player.current if player else None
+    if player is None or track is None:
+        embed = discord.Embed(
+            title="재생 중인 곡이 없습니다",
+            description="이 채널에 **노래 제목이나 링크**를 입력하면 바로 재생됩니다." if panel else "`/재생` 으로 노래를 틀어보세요.",
+            color=MUTED,
+        )
+        embed.set_footer(text=f"반복: {LoopMode.OFF.label} · 자동 재생: {'켬' if autoplay else '끔'}")
+        return embed
+
+    loading = player.current_plan is None
+    title = "불러오는 중…" if loading else ("일시정지됨" if player.is_paused else "지금 재생 중")
+    lines = [track_line(track)]
+    requester = _requester(track)
+    if requester:
+        lines.append(f"신청: {requester}")
+    if player.current_plan:
+        lines.append(f"음질: {player.current_plan.describe()} (채널 {player.current_plan.channel_kbps}kbps)")
+    embed = discord.Embed(title=title, description="\n".join(lines), color=ACCENT)
+    if track.thumbnail:
+        embed.set_thumbnail(url=track.thumbnail)
+
+    if panel:
+        if player.queue:
+            preview = [
+                f"`{i}.` {track_line(t, link=False)}"
+                for i, t in enumerate(player.queue[:PANEL_QUEUE_PREVIEW], start=1)
+            ]
+            rest = len(player.queue) - PANEL_QUEUE_PREVIEW
+            if rest > 0:
+                preview.append(f"… 외 {rest}곡")
+            embed.add_field(name=f"다음 곡 ({len(player.queue)})", value="\n".join(preview)[:1024], inline=False)
+        hint = quality_hint(player)
+        if hint:
+            embed.add_field(name="음질 안내", value=hint, inline=False)
+
+    embed.set_footer(
+        text=f"반복: {player.loop_mode.label} · 자동 재생: {'켬' if player.autoplay else '끔'}"
+    )
+    return embed
+
+
+def queue_embed(player: "GuildPlayer", page: int = 1) -> discord.Embed:
+    total = len(player.queue)
+    pages = max(1, (total + QUEUE_PAGE_SIZE - 1) // QUEUE_PAGE_SIZE)
+    page = max(1, min(page, pages))
+    start = (page - 1) * QUEUE_PAGE_SIZE
+
+    lines = []
+    if player.current:
+        lines.append(f"**지금** {track_line(player.current)}")
+        lines.append("")
+    if total == 0:
+        lines.append("대기 중인 곡이 없습니다.")
+    for i, track in enumerate(player.queue[start : start + QUEUE_PAGE_SIZE], start=start + 1):
+        lines.append(f"`{i}.` {track_line(track, link=False)}")
+
+    known = [t.duration for t in player.queue if t.duration]
+    footer = f"{page}/{pages} 쪽 · 총 {total}곡"
+    if known:
+        footer += f" · 약 {format_duration(sum(known))}"
+    footer += f" · 반복: {player.loop_mode.label} · 자동 재생: {'켬' if player.autoplay else '끔'}"
+
+    embed = discord.Embed(title="대기열", description="\n".join(lines)[:4000], color=ACCENT)
+    embed.set_footer(text=footer)
+    return embed

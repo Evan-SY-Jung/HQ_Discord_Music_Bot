@@ -1,0 +1,462 @@
+"""서버(길드)별 플레이어: 대기열, 반복, 셔플, 자동 재생, 실제 재생 루프."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+import time
+from collections import deque
+from typing import TYPE_CHECKING
+
+import discord
+
+from .models import LoopMode, StreamInfo, Track
+from .quality import PlaybackPlan, ffmpeg_kwargs, plan_playback
+from .sources import SourceError
+
+if TYPE_CHECKING:
+    from .bot import HQBot
+
+log = logging.getLogger(__name__)
+
+STREAM_CACHE_SECONDS = 30 * 60  # 유튜브 스트림 주소를 재사용하는 시간
+QUICK_FAIL_SECONDS = 3.0  # 이보다 빨리 끝나면 재생 실패로 본다
+MAX_CONSECUTIVE_FAILURES = 3
+VOICE_CONNECT_TIMEOUT = 30.0
+
+
+def humans_in(channel: discord.abc.Connectable | None) -> int:
+    members = getattr(channel, "members", None) or []
+    return sum(1 for m in members if not m.bot)
+
+
+class GuildPlayer:
+    def __init__(self, bot: "HQBot", guild: discord.Guild) -> None:
+        self.bot = bot
+        self.guild = guild
+        self.queue: list[Track] = []
+        self.current: Track | None = None
+        self.current_plan: PlaybackPlan | None = None
+        self.current_info: StreamInfo | None = None
+        self.loop_mode: LoopMode = LoopMode.OFF
+        self.autoplay: bool = bot.store.get_autoplay(guild.id)
+        self.voice: discord.VoiceClient | None = None
+        self.text_channel_id: int | None = None
+
+        self._recent_ids: deque[str] = deque(maxlen=100)
+        self._last_played: Track | None = None
+        self._wake = asyncio.Event()
+        self._finished = asyncio.Event()
+        self._skip_requested = False
+        self._stop_requested = False
+        self._after_error: Exception | None = None
+        self._failures = 0
+        self._task: asyncio.Task | None = None
+        self._alone_task: asyncio.Task | None = None
+        self._closed = False
+
+    # ------------------------------------------------------------ properties
+
+    @property
+    def is_playing(self) -> bool:
+        return bool(self.voice and (self.voice.is_playing() or self.voice.is_paused()))
+
+    @property
+    def is_paused(self) -> bool:
+        return bool(self.voice and self.voice.is_paused())
+
+    @property
+    def channel(self) -> discord.VoiceChannel | discord.StageChannel | None:
+        return self.voice.channel if self.voice else None  # type: ignore[return-value]
+
+    # --------------------------------------------------------------- control
+
+    def start(self) -> None:
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._run(), name=f"player-{self.guild.id}")
+
+    def add(self, tracks: list[Track], *, front: bool = False) -> int:
+        """대기열에 곡을 넣고 실제로 들어간 곡 수를 돌려준다."""
+        room = self.bot.config.max_queue_size - len(self.queue)
+        accepted = tracks[: max(0, room)]
+        if not accepted:
+            return 0
+        if front:
+            self.queue[0:0] = accepted
+        else:
+            self.queue.extend(accepted)
+        self._failures = 0
+        self._wake.set()
+        self._notify()
+        return len(accepted)
+
+    def skip(self) -> bool:
+        """현재 곡을 넘긴다. 곡을 불러오는 중이어도 동작한다."""
+        if self.current is None:
+            return False
+        self._skip_requested = True
+        if self.is_playing:
+            self.voice.stop()  # type: ignore[union-attr]
+        return True
+
+    def stop(self) -> None:
+        """대기열을 비우고 재생을 멈춘다(음성 채널에는 남는다)."""
+        self.queue.clear()
+        self._stop_requested = True
+        self._skip_requested = True
+        if self.is_playing:
+            self.voice.stop()  # type: ignore[union-attr]
+        self._notify()
+
+    def pause(self) -> bool:
+        if self.voice and self.voice.is_playing():
+            self.voice.pause()
+            self._notify()
+            return True
+        return False
+
+    def resume(self) -> bool:
+        if self.voice and self.voice.is_paused():
+            self.voice.resume()
+            self._notify()
+            return True
+        return False
+
+    def toggle_pause(self) -> bool | None:
+        """일시정지면 True, 다시 재생이면 False, 재생 중인 곡이 없으면 None."""
+        if self.pause():
+            return True
+        if self.resume():
+            return False
+        return None
+
+    def shuffle(self) -> int:
+        random.shuffle(self.queue)
+        self._notify()
+        return len(self.queue)
+
+    def remove(self, position: int) -> Track | None:
+        """1부터 시작하는 번호의 곡을 대기열에서 뺀다."""
+        if 1 <= position <= len(self.queue):
+            track = self.queue.pop(position - 1)
+            self._notify()
+            return track
+        return None
+
+    def set_loop(self, mode: LoopMode) -> None:
+        self.loop_mode = mode
+        self._notify()
+
+    def set_autoplay(self, enabled: bool) -> None:
+        self.autoplay = enabled
+        self.bot.store.set_autoplay(self.guild.id, enabled)
+        if enabled:
+            self._wake.set()
+        self._notify()
+
+    async def close(self) -> None:
+        """재생을 끝내고 음성 채널에서 나간다."""
+        if self._closed:
+            return
+        self._closed = True
+        self.queue.clear()
+        for task in (self._task, self._alone_task):
+            if task and not task.done() and task is not asyncio.current_task():
+                task.cancel()
+        voice, self.voice = self.voice, None
+        if voice is not None:
+            try:
+                voice.stop()
+                await voice.disconnect(force=True)
+            except Exception:  # 이미 끊긴 연결일 수 있다
+                log.debug("음성 연결 해제 중 오류", exc_info=True)
+        self.current = None
+        self.current_plan = None
+        self.current_info = None
+        self._notify()
+
+    # ------------------------------------------------------- alone handling
+
+    def on_listeners_changed(self) -> None:
+        """채널에 사람이 없으면 일정 시간 뒤 나가고, 돌아오면 취소한다."""
+        alone = humans_in(self.channel) == 0
+        if alone and (self._alone_task is None or self._alone_task.done()):
+            self._alone_task = asyncio.create_task(self._leave_when_alone())
+        elif not alone and self._alone_task and not self._alone_task.done():
+            self._alone_task.cancel()
+            self._alone_task = None
+
+    async def _leave_when_alone(self) -> None:
+        await asyncio.sleep(self.bot.config.idle_timeout)
+        if humans_in(self.channel) == 0:
+            log.info("[%s] 채널에 아무도 없어 나갑니다", self.guild.name)
+            await self.bot.players.destroy(self.guild.id, reason="alone")
+
+    # ------------------------------------------------------------- main loop
+
+    async def _run(self) -> None:
+        try:
+            while not self._closed:
+                track = await self._next_track()
+                if track is None:
+                    log.info("[%s] 대기열이 비어 있어 나갑니다", self.guild.name)
+                    self.bot.players.schedule_destroy(self.guild.id, reason="idle")
+                    return
+                await self._play(track)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("[%s] 플레이어 루프가 예기치 않게 종료되었습니다", self.guild.name)
+            self.bot.players.schedule_destroy(self.guild.id, reason="error")
+
+    async def _next_track(self) -> Track | None:
+        while True:
+            if self.queue:
+                return self.queue.pop(0)
+
+            if self.autoplay and not self._stop_requested and humans_in(self.channel) > 0:
+                await self._fill_autoplay()
+                if self.queue:
+                    continue
+
+            # 여기부터 wait 까지는 await 가 없어야 추가 알림을 놓치지 않는다.
+            self._stop_requested = False
+            self._wake.clear()
+            if self.current is not None:
+                self.current = None
+                self.current_plan = None
+                self.current_info = None
+                self._notify()
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=self.bot.config.idle_timeout)
+            except asyncio.TimeoutError:
+                if not self.queue:
+                    return None
+
+    async def _fill_autoplay(self) -> None:
+        seed = self._last_played
+        if seed is None or not seed.video_id:
+            return
+        candidates = await asyncio.to_thread(self.bot.ytmusic.radio, seed.video_id)
+        for candidate in candidates:
+            if candidate.video_id and candidate.video_id not in self._recent_ids:
+                candidate.requester_name = "자동 재생"
+                self.queue.append(candidate)
+                self._notify()
+                return
+
+    async def _prepare(self, track: Track) -> tuple[StreamInfo, PlaybackPlan, discord.AudioSource]:
+        if self.voice is None or not self.voice.is_connected():
+            raise SourceError("음성 채널에 연결되어 있지 않습니다.")
+
+        if not track.video_id and not track.page_url:
+            # 스포티파이 곡: 유튜브 뮤직에서 같은 곡을 찾는다.
+            match = await asyncio.to_thread(
+                self.bot.ytmusic.find_match, track.title, track.artist, track.duration
+            )
+            if match is None:
+                match = await asyncio.to_thread(self.bot.youtube.search_first, track.search_query)
+            if match is None or not match.video_id:
+                raise SourceError(f"유튜브에서 '{track.display}' 을(를) 찾지 못했습니다.")
+            track.video_id = match.video_id
+            track.thumbnail = track.thumbnail or match.thumbnail
+            track.duration = track.duration or match.duration
+
+        info: StreamInfo | None = None
+        cached = track.extra.get("stream")
+        if cached and time.monotonic() - cached[1] < STREAM_CACHE_SECONDS:
+            info = cached[0]
+        if info is None:
+            info = await asyncio.to_thread(self.bot.youtube.extract_stream, track.playback_url)
+            track.extra["stream"] = (info, time.monotonic())
+
+        if info.title and not track.title:
+            track.title = info.title
+            track.artist = track.artist or info.uploader
+        track.duration = track.duration or info.duration
+        track.thumbnail = track.thumbnail or info.thumbnail
+
+        plan = plan_playback(
+            info,
+            channel_bitrate_bps=self.voice.channel.bitrate,  # type: ignore[union-attr]
+            max_kbps=self.bot.config.max_bitrate_kbps,
+        )
+        source = discord.FFmpegOpusAudio(
+            info.url, **ffmpeg_kwargs(info, plan, self.bot.config.ytdlp_proxy)
+        )
+        return info, plan, source
+
+    async def _play(self, track: Track) -> None:
+        self.current = track
+        self.current_plan = None
+        self.current_info = None
+        self._skip_requested = False
+        self._stop_requested = False
+        self._notify()
+
+        try:
+            info, plan, source = await self._prepare(track)
+        except SourceError as exc:
+            await self._on_failure(track, str(exc))
+            return
+        except Exception as exc:
+            log.exception("[%s] 곡 준비 중 오류: %s", self.guild.name, track.display)
+            await self._on_failure(track, f"곡을 준비하는 중 오류가 발생했습니다: {exc}")
+            return
+
+        if self._skip_requested or self.voice is None or not self.voice.is_connected():
+            source.cleanup()
+            return
+
+        self.current_info = info
+        self.current_plan = plan
+        self._finished.clear()
+        self._after_error = None
+        loop = asyncio.get_running_loop()
+
+        def after(error: Exception | None) -> None:
+            self._after_error = error
+            loop.call_soon_threadsafe(self._finished.set)
+
+        started = time.monotonic()
+        try:
+            self.voice.play(source, after=after)
+        except discord.ClientException as exc:
+            source.cleanup()
+            await self._on_failure(track, f"재생을 시작하지 못했습니다: {exc}")
+            return
+
+        log.info(
+            "[%s] 재생: %s | %s (채널 %dkbps, 포맷 %s)",
+            self.guild.name, track.display, plan.describe(), plan.channel_kbps, info.format_id,
+        )
+        self.bot.dispatch("hq_track_start", self, track, plan)
+        self._notify()
+
+        await self._finished.wait()
+        elapsed = time.monotonic() - started
+
+        if track.video_id:
+            self._recent_ids.append(track.video_id)
+        self._last_played = track
+
+        interrupted = self._skip_requested or self._stop_requested
+        # 원래 몇 초짜리인 짧은 곡은 금방 끝나는 것이 정상이다.
+        expected_longer = track.duration is None or track.duration > QUICK_FAIL_SECONDS * 2
+        if self._after_error or (not interrupted and elapsed < QUICK_FAIL_SECONDS and expected_longer):
+            track.extra.pop("stream", None)  # 만료된 주소일 수 있으니 다음엔 새로 받는다
+            detail = str(self._after_error) if self._after_error else "스트림이 바로 끊겼습니다"
+            await self._on_failure(track, f"재생 중 문제가 발생했습니다: {detail}")
+            return
+
+        self._failures = 0
+        if self._stop_requested:
+            return
+        if self.loop_mode is LoopMode.ONE and not self._skip_requested:
+            self.queue.insert(0, track)
+        elif self.loop_mode is LoopMode.ALL:
+            self.queue.append(track)
+
+    async def _on_failure(self, track: Track, message: str) -> None:
+        self._failures += 1
+        log.warning("[%s] 재생 실패 (%d회 연속): %s — %s", self.guild.name, self._failures, track.display, message)
+        if self._failures >= MAX_CONSECUTIVE_FAILURES and self.queue:
+            dropped = len(self.queue)
+            self.queue.clear()
+            message += f"\n연속 {self._failures}곡 재생에 실패해 남은 대기열 {dropped}곡을 비웠습니다."
+        self.bot.dispatch("hq_track_error", self, track, message)
+        self._notify()
+        await asyncio.sleep(1)  # 실패가 이어질 때 빠르게 반복되지 않게 한다
+
+    def _notify(self) -> None:
+        self.bot.dispatch("hq_player_update", self)
+
+
+class PlayerManager:
+    def __init__(self, bot: "HQBot") -> None:
+        self.bot = bot
+        self._players: dict[int, GuildPlayer] = {}
+        self._locks: dict[int, asyncio.Lock] = {}
+        self._background: set[asyncio.Task] = set()
+
+    def get(self, guild_id: int) -> GuildPlayer | None:
+        return self._players.get(guild_id)
+
+    def lock(self, guild_id: int) -> asyncio.Lock:
+        return self._locks.setdefault(guild_id, asyncio.Lock())
+
+    async def ensure(
+        self,
+        guild: discord.Guild,
+        voice_channel: discord.VoiceChannel | discord.StageChannel,
+        text_channel_id: int | None,
+    ) -> GuildPlayer:
+        """플레이어를 만들고 음성 채널에 연결한다. 이미 있으면 그대로 돌려준다."""
+        async with self.lock(guild.id):
+            player = self._players.get(guild.id)
+            if player and player.voice and player.voice.is_connected():
+                if text_channel_id:
+                    player.text_channel_id = text_channel_id
+                return player
+            if player:
+                await player.close()
+                self._players.pop(guild.id, None)
+
+            stale = guild.voice_client
+            if stale is not None:
+                await stale.disconnect(force=True)
+
+            await self._maybe_raise_bitrate(guild, voice_channel)
+            try:
+                voice = await voice_channel.connect(
+                    timeout=VOICE_CONNECT_TIMEOUT, reconnect=True, self_deaf=True
+                )
+            except asyncio.TimeoutError as exc:
+                raise SourceError("음성 채널 연결 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.") from exc
+            except discord.ClientException as exc:
+                raise SourceError(f"음성 채널에 연결하지 못했습니다: {exc}") from exc
+
+            if isinstance(voice_channel, discord.StageChannel):
+                try:
+                    await guild.me.edit(suppress=False)
+                except discord.HTTPException:
+                    log.info("[%s] 스테이지에서 발언 권한을 얻지 못했습니다", guild.name)
+
+            player = GuildPlayer(self.bot, guild)
+            player.voice = voice
+            player.text_channel_id = text_channel_id
+            self._players[guild.id] = player
+            player.start()
+            return player
+
+    async def _maybe_raise_bitrate(
+        self, guild: discord.Guild, channel: discord.VoiceChannel | discord.StageChannel
+    ) -> None:
+        if not self.bot.config.auto_raise_channel_bitrate:
+            return
+        limit = int(guild.bitrate_limit)
+        if channel.bitrate >= limit or not channel.permissions_for(guild.me).manage_channels:
+            return
+        try:
+            await channel.edit(bitrate=limit, reason="HQ 뮤직봇: 채널 비트레이트를 서버 최대치로 설정")
+            log.info("[%s] #%s 비트레이트를 %dkbps 로 올렸습니다", guild.name, channel.name, limit // 1000)
+        except discord.HTTPException:
+            log.warning("[%s] 채널 비트레이트를 올리지 못했습니다", guild.name, exc_info=True)
+
+    async def destroy(self, guild_id: int, *, reason: str = "manual") -> None:
+        player = self._players.pop(guild_id, None)
+        if player is None:
+            return
+        await player.close()
+        self.bot.dispatch("hq_player_closed", player, reason)
+
+    def schedule_destroy(self, guild_id: int, *, reason: str) -> None:
+        """플레이어 자신의 루프 안에서 정리를 요청할 때 쓴다(자기 자신을 기다리지 않도록 따로 실행)."""
+        task = asyncio.create_task(self.destroy(guild_id, reason=reason))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def close_all(self) -> None:
+        for guild_id in list(self._players):
+            await self.destroy(guild_id, reason="shutdown")
