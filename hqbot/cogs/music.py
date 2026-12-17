@@ -156,12 +156,18 @@ class Music(commands.Cog):
     def can_manage(member: discord.Member) -> bool:
         return member.guild_permissions.manage_guild
 
-    def save_playlist(self, guild: discord.Guild, member: discord.Member, name: str) -> tuple[Playlist, bool]:
-        """지금 곡과 대기열을 플레이리스트로 저장한다."""
+    def playlist_candidates(self, guild: discord.Guild) -> list[Track]:
+        """플리로 저장할 곡: 재생 중이면 지금 곡과 대기열, 아니면 방금까지 들은 곡."""
         player = self.bot.players.get(guild.id)
-        tracks = ([player.current] if player and player.current else []) + (list(player.queue) if player else [])
+        if player is not None and (player.current is not None or player.queue):
+            return ([player.current] if player.current else []) + list(player.queue)
+        return self.bot.players.played_tracks(guild.id)
+
+    def save_playlist(self, guild: discord.Guild, member: discord.Member, name: str) -> tuple[Playlist, bool]:
+        """지금 곡과 대기열(재생 중이 아니면 방금 들은 곡)을 플레이리스트로 저장한다."""
+        tracks = self.playlist_candidates(guild)
         if not tracks:
-            raise PlaylistError("저장할 곡이 없습니다. 노래를 틀어 놓은 상태에서 저장해 주세요.")
+            raise PlaylistError("저장할 곡이 없습니다. 노래를 들은 뒤에 저장해 주세요.")
         return self.bot.store.save_playlist(
             guild.id, member.id, member.display_name, name, tracks, can_manage=self.can_manage(member)
         )

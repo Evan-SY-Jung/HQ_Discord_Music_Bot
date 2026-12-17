@@ -25,7 +25,13 @@ STREAM_CACHE_SECONDS = 30 * 60  # 유튜브 스트림 주소를 재사용하는 
 QUICK_FAIL_SECONDS = 3.0  # 이보다 빨리 끝나면 재생 실패로 본다
 MAX_CONSECUTIVE_FAILURES = 3
 HISTORY_LIMIT = 50
+SESSION_LIMIT = 500  # '방금 들은 곡'으로 저장할 수 있는 최대 곡 수
 VOICE_CONNECT_TIMEOUT = 30.0
+
+
+def track_key(track: Track) -> tuple:
+    """같은 곡인지 판단하는 기준."""
+    return ("id", track.video_id) if track.video_id else ("name", track.title, track.artist)
 
 
 def humans_in(channel: discord.abc.Connectable | None) -> int:
@@ -47,6 +53,7 @@ class GuildPlayer:
         self.text_channel_id: int | None = None
 
         self.history: list[Track] = []  # 이미 재생한 곡(이전 곡 버튼용), 최근 것이 뒤
+        self.session: list[Track] = []  # 이번에 들어와서 들은 곡(중복 없이, 들은 순서대로). 플리 저장용
         self._recent_ids: deque[str] = deque(maxlen=100)
         self._last_played: Track | None = None
         self._going_back = False
@@ -501,6 +508,7 @@ class GuildPlayer:
             return
         self.history.append(track)
         del self.history[:-HISTORY_LIMIT]
+        self._remember(track)
         if self._stop_requested:
             return
         if self.loop_mode is LoopMode.ONE and not self._skip_requested:
@@ -508,6 +516,18 @@ class GuildPlayer:
             self.queue.insert(0, track)
         elif self.loop_mode is LoopMode.ALL:
             self.queue.append(track)
+
+    def _remember(self, track: Track) -> None:
+        key = track_key(track)
+        if len(self.session) < SESSION_LIMIT and all(track_key(t) != key for t in self.session):
+            self.session.append(track)
+
+    def played_tracks(self) -> list[Track]:
+        """이번에 들은 곡. 듣다가 나간 곡도 포함한다."""
+        tracks = list(self.session)
+        if self.current is not None and all(track_key(t) != track_key(self.current) for t in tracks):
+            tracks.append(self.current)
+        return tracks
 
     async def _on_failure(self, track: Track, message: str) -> None:
         self._failures += 1
@@ -532,9 +552,17 @@ class PlayerManager:
         self._players: dict[int, GuildPlayer] = {}
         self._locks: dict[int, asyncio.Lock] = {}
         self._background: set[asyncio.Task] = set()
+        self._last_session: dict[int, list[Track]] = {}  # 음성 채널에서 나간 뒤에도 저장할 수 있게 남겨 둔다
 
     def get(self, guild_id: int) -> GuildPlayer | None:
         return self._players.get(guild_id)
+
+    def played_tracks(self, guild_id: int) -> list[Track]:
+        """이 서버에서 가장 최근에 들은 곡들(지금 연결 중이면 이번 연결, 아니면 지난 연결)."""
+        player = self._players.get(guild_id)
+        if player is not None and player.played_tracks():
+            return player.played_tracks()
+        return list(self._last_session.get(guild_id, []))
 
     def lock(self, guild_id: int) -> asyncio.Lock:
         return self._locks.setdefault(guild_id, asyncio.Lock())
@@ -601,6 +629,9 @@ class PlayerManager:
         player = self._players.pop(guild_id, None)
         if player is None:
             return
+        played = player.played_tracks()
+        if played:
+            self._last_session[guild_id] = played
         await player.close()
         self.bot.dispatch("hq_player_closed", player, reason)
 

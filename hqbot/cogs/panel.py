@@ -1,7 +1,8 @@
 """노래 전용 채널과 패널.
 
 ``/셋업`` 으로 채널을 만들면 패널 메시지 하나가 고정된다. 채널에 제목이나 링크를 입력하면
-바로 재생되고, 패널의 버튼으로 재생을 조작한다. 패널은 재생 위치에 맞춰 주기적으로 갱신된다.
+바로 재생되고, 패널의 버튼으로 재생을 조작한다. 플레이리스트 저장/불러오기는 아무것도
+재생하지 않을 때의 메인 화면에만 있다.
 
 버튼을 누른 결과로 열리는 화면(검색 결과, 대기열, 플레이리스트 등)은 누른 사람에게만 보인다.
 """
@@ -16,11 +17,11 @@ from typing import TYPE_CHECKING, Awaitable, Callable
 
 import discord
 from discord import app_commands
-from discord.ext import commands, tasks
+from discord.ext import commands
 
 from .. import ui
 from ..models import LoopMode, Track, format_duration
-from ..player import GuildPlayer, humans_in
+from ..player import GuildPlayer
 from ..sources import SourceError
 from ..sources.resolver import Resolved, classify
 from ..store import Playlist, PlaylistError
@@ -34,9 +35,6 @@ log = logging.getLogger(__name__)
 CHANNEL_NAME = "🎵노래-신청"
 CHANNEL_TOPIC = "노래 제목이나 유튜브·유튜브 뮤직·스포티파이 링크를 입력하면 재생됩니다."
 REFRESH_DELAY = 1.0  # 패널 갱신을 모아서 처리하는 간격(초)
-# 디스코드는 오래된 메시지를 자주 고치는 것을 더 엄격하게 제한한다. 진행 바를 계속 갱신할 수 있도록
-# 재생 중에는 패널이 이 시간보다 오래되면 새 메시지로 바꾼다(노래 채널에는 패널뿐이라 티가 나지 않는다).
-PANEL_MAX_AGE = 50 * 60
 NOTICE_SECONDS = 8
 SUBVIEW_TIMEOUT = 180
 SELECT_LIMIT = 25  # 디스코드 선택 메뉴의 최대 항목 수
@@ -90,7 +88,11 @@ class PanelLayout(discord.ui.LayoutView):
         track = player.current if player else None
         if everything:
             # 재시작 직후 등록용: 모든 버튼을 한 번씩 담는다.
-            children: list[discord.ui.Item] = [discord.ui.TextDisplay("패널"), *self._playing_rows(None, autoplay)]
+            children: list[discord.ui.Item] = [
+                discord.ui.TextDisplay("패널"),
+                *self._playing_rows(None, autoplay),
+                discord.ui.ActionRow(self._playlist_load_button(), self._playlist_save_button()),
+            ]
         elif player is None or track is None:
             children = self._idle(player, autoplay)
         else:
@@ -116,13 +118,23 @@ class PanelLayout(discord.ui.LayoutView):
             discord.ui.Separator(),
             discord.ui.ActionRow(
                 self._button("search", "음악 검색하기", "🔍", Success),
-                self._button("plload", "플리 불러오기", "📂"),
+                self._playlist_load_button(),
+                self._playlist_save_button(),
                 self._button("recent", "최근", "🕘"),
-                self._button(
-                    "autoplay", f"자동 재생: {'켬' if autoplay else '끔'}", "♾️", Success if autoplay else Secondary
-                ),
+                self._autoplay_button(autoplay),
             ),
         ]
+
+    def _playlist_load_button(self) -> discord.ui.Button:
+        return self._button("plload", "플리 불러오기", "📂", Primary)
+
+    def _playlist_save_button(self) -> discord.ui.Button:
+        return self._button("plsave", "플리 저장", "💾")
+
+    def _autoplay_button(self, autoplay: bool) -> discord.ui.Button:
+        return self._button(
+            "autoplay", f"자동 재생: {'켬' if autoplay else '끔'}", "♾️", Success if autoplay else Secondary
+        )
 
     def _playing(self, player: GuildPlayer, track: Track) -> list[discord.ui.Item]:
         loading = player.current_plan is None
@@ -134,12 +146,15 @@ class PanelLayout(discord.ui.LayoutView):
         if track.artist:
             lines.append(discord.utils.escape_markdown(track.artist))
         position = player.position
-        lines.append(ui.progress_bar(position, track.duration))
+        if track.duration:
+            length = format_duration(track.duration)
+            if not loading and not player.is_paused and position is not None:
+                # 디스코드가 알아서 줄여 가는 남은 시간 표시(패널을 고치지 않아도 갱신된다).
+                lines.append(f"⏱ <t:{int(time.time() + track.duration - position)}:R> 끝 ({length})")
+            else:
+                lines.append(f"⏱ {length}")
 
         details = []
-        if not loading and not player.is_paused and track.duration and position is not None:
-            # 디스코드가 알아서 줄여 가는 남은 시간 표시(패널을 고치지 않아도 갱신된다).
-            details.append(f"<t:{int(time.time() + track.duration - position)}:R> 끝")
         if player.channel is not None:
             details.append(f"🔊 {player.channel.mention}")
         if track.requester_id:
@@ -192,17 +207,10 @@ class PanelLayout(discord.ui.LayoutView):
                 self._button("queue", "대기열", "📋", Primary),
                 self._button("seek", "구간 이동", "↔️"),
                 self._button("shuffle", "셔플", "🔀"),
-                self._button(
-                    "autoplay", f"자동 재생: {'켬' if autoplay else '끔'}", "♾️", Success if autoplay else Secondary
-                ),
+                self._autoplay_button(autoplay),
                 self._button("search", "음악 검색하기", "🔍", Success),
             ),
-            discord.ui.ActionRow(
-                self._button("plsave", "플리 저장", "💾"),
-                self._button("plload", "플리 불러오기", "📂"),
-                self._button("recent", "최근", "🕘"),
-                self._button("leave", "나가기", "👋"),
-            ),
+            discord.ui.ActionRow(self._button("recent", "최근", "🕘")),
         ]
 
 
@@ -253,9 +261,11 @@ class PlaylistSaveModal(discord.ui.Modal, title="플레이리스트 저장"):
         label="플레이리스트 이름", placeholder="내가 만든 같은 이름이 있으면 덮어써요", max_length=40
     )
 
-    def __init__(self, cog: "Panel") -> None:
+    def __init__(self, cog: "Panel", count: int | None = None) -> None:
         super().__init__(timeout=300)
         self.cog = cog
+        if count:
+            self.name.placeholder = f"방금 들은 {count}곡을 이 이름으로 저장해요"
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         try:
@@ -553,32 +563,12 @@ class Panel(commands.Cog):
     async def cog_load(self) -> None:
         # 재시작 후에도 기존 패널의 버튼이 동작하도록 등록한다.
         self.bot.add_view(PanelLayout(self, everything=True))
-        interval = self.bot.config.progress_update_seconds
-        if interval > 0:
-            self.progress_tick.change_interval(seconds=interval)
-            self.progress_tick.start()
 
     async def cog_unload(self) -> None:
-        self.progress_tick.cancel()
         for task in self._tasks.values():
             task.cancel()
 
     # -------------------------------------------------------------- refresh
-
-    @tasks.loop(seconds=5)
-    async def progress_tick(self) -> None:
-        """재생 중인 서버의 패널을 주기적으로 갱신해 진행 바가 차오르게 한다."""
-        for guild in self.bot.guilds:
-            player = self.bot.players.get(guild.id)
-            if player is None or player.current_plan is None or player.is_paused:
-                continue
-            if not player.is_playing or humans_in(player.channel) == 0:
-                continue
-            self.schedule_refresh(guild.id)
-
-    @progress_tick.before_loop
-    async def _wait_until_ready(self) -> None:
-        await self.bot.wait_until_ready()
 
     def schedule_refresh(self, guild_id: int) -> None:
         """패널 갱신을 예약한다. 짧은 시간에 여러 번 불려도 한 번만 수정한다."""
@@ -618,14 +608,10 @@ class Panel(commands.Cog):
 
         layout = self.render(guild_id)
         if location.message_id is not None:
-            old = channel.get_partial_message(location.message_id)
-            player = self.bot.players.get(guild_id)
-            age = (discord.utils.utcnow() - discord.utils.snowflake_time(location.message_id)).total_seconds()
-            stale = age > PANEL_MAX_AGE and player is not None and player.current is not None
+            old: discord.PartialMessage | None = channel.get_partial_message(location.message_id)
             try:
-                if not stale:
-                    await old.edit(view=layout)
-                    return
+                await old.edit(view=layout)  # type: ignore[union-attr]
+                return
             except discord.NotFound:
                 old = None  # 패널 메시지가 지워졌으면 새로 만든다
             except discord.Forbidden:
@@ -691,6 +677,12 @@ class Panel(commands.Cog):
                 embed=ui.info_embed("🕘 최근에 재생한 곡이에요"), view=picker, ephemeral=True
             )
             return
+        if key == "plsave":
+            tracks = self.music.playlist_candidates(guild)
+            if not tracks:
+                raise PlaylistError("저장할 곡이 없습니다. 노래를 들은 뒤에 저장해 주세요.")
+            await interaction.response.send_modal(PlaylistSaveModal(self, len(tracks)))
+            return
         if key == "autoplay":
             player = self.bot.players.get(guild.id)
             enabled = not self.bot.store.get_autoplay(guild.id)
@@ -708,15 +700,6 @@ class Panel(commands.Cog):
             if player.current is None or player.current_plan is None:
                 raise SourceError("재생 중인 곡이 없습니다.")
             await interaction.response.send_modal(SeekModal(self))
-            return
-        if key == "plsave":
-            if player.current is None and not player.queue:
-                raise PlaylistError("저장할 곡이 없습니다.")
-            await interaction.response.send_modal(PlaylistSaveModal(self))
-            return
-        if key == "leave":
-            await interaction.response.defer()
-            await self.bot.players.destroy(guild.id, reason="manual")
             return
 
         if key == "prev":

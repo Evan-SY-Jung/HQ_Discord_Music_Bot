@@ -19,11 +19,6 @@ def _bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on", "y"}
 
 
-def _progress_interval(seconds: int) -> int:
-    """패널 진행 바 갱신 간격. 0 이하는 끔, 너무 잦으면 디스코드 제한에 걸리므로 3초 이상으로 맞춘다."""
-    return 0 if seconds <= 0 else max(3, seconds)
-
-
 def _int(name: str, default: int) -> int:
     raw = os.getenv(name)
     if raw is None or raw.strip() == "":
@@ -65,7 +60,6 @@ class Config:
     ytmusic_premium: bool
     max_download_minutes: int
     ytmusic_language: str
-    progress_update_seconds: int = 5  # 패널 진행 바 갱신 간격(초). 0 이면 끔
 
     @property
     def cache_dir(self) -> Path:
@@ -137,5 +131,4 @@ class Config:
             ytmusic_premium=_bool("YTMUSIC_PREMIUM", False),
             max_download_minutes=max(1, _int("MAX_DOWNLOAD_MINUTES", 30)),
             ytmusic_language=_str("YTMUSIC_LANGUAGE") or "ko",
-            progress_update_seconds=_progress_interval(_int("PROGRESS_UPDATE_SECONDS", 5)),
         )

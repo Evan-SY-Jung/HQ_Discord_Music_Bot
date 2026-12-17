@@ -19,19 +19,7 @@ ERROR = 0xED4245
 MUTED = 0x2B2D31
 QUEUE_PAGE_SIZE = 10
 PANEL_QUEUE_PREVIEW = 5
-PROGRESS_SEGMENTS = 20
 _SIZED_IMAGE = re.compile(r"=w\d+-h\d+")
-
-
-def progress_bar(position: float | None, duration: int | float | None, segments: int = PROGRESS_SEGMENTS) -> str:
-    """재생 위치만큼 채워진 막대. 예: ``1:23 ▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱ 3:00``"""
-    if position is None:
-        return f"`--:--` {'▱' * segments} `{format_duration(duration)}`"
-    if not duration:
-        return f"`{format_duration(position)}` 재생 중"
-    ratio = max(0.0, min(1.0, position / duration))
-    filled = min(segments, int(ratio * segments + 1e-9))
-    return f"`{format_duration(position)}` {'▰' * filled}{'▱' * (segments - filled)} `{format_duration(duration)}`"
 
 
 def parse_time(text: str) -> int | None:
@@ -153,7 +141,6 @@ def now_playing_embed(player: "GuildPlayer | None", *, autoplay: bool = False, p
     if requester:
         lines.append(f"신청: {requester}")
     if player.current_plan:
-        lines.append(progress_bar(player.position, track.duration))
         lines.append(f"음질: {player.current_plan.describe()} (채널 {player.current_plan.channel_kbps}kbps)")
     if player.current_info and player.current_info.degraded:
         lines.append("⚠️ 유튜브 차단으로 음질이 낮은 우회 소스를 쓰고 있습니다. `/음질` 을 확인해 주세요.")

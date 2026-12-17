@@ -8,7 +8,6 @@ import discord
 import pytest
 
 from hqbot import ui
-from hqbot.cogs import panel as panel_module
 from hqbot.cogs.panel import (
     Panel, PanelLayout, PlaylistSaveModal, PlaylistView, QueueView, SearchModal, SeekModal, TrackPicker,
 )
@@ -99,16 +98,7 @@ def error_text(interaction) -> str:
     return kwargs["embed"].description
 
 
-# ---------------------------------------------------------------- 진행 바
-
-
-def test_progress_bar_fills_in_proportion_to_the_position():
-    assert ui.progress_bar(0, 200) == "`0:00` " + "▱" * 20 + " `3:20`"
-    assert ui.progress_bar(100, 200) == "`1:40` " + "▰" * 10 + "▱" * 10 + " `3:20`"
-    assert ui.progress_bar(200, 200) == "`3:20` " + "▰" * 20 + " `3:20`"
-    assert ui.progress_bar(999, 200).count("▰") == 20  # 넘쳐도 막대는 가득 찬 상태까지만
-    assert ui.progress_bar(None, 200).startswith("`--:--`")  # 불러오는 중
-    assert "▰" not in ui.progress_bar(75, None) and "1:15" in ui.progress_bar(75, None)  # 길이를 모르는 방송
+# ---------------------------------------------------------------- 입력·이미지
 
 
 def test_time_input_is_understood_in_common_forms():
@@ -132,7 +122,7 @@ def test_album_art_is_requested_in_a_large_size():
 async def test_idle_panel_offers_search_playlists_and_recent(stage):
     layout = stage.panel.render(stage.guild.id)
     assert "이 채널에 입력하면 바로 재생" in texts(layout)
-    assert set(buttons(layout)) == {"음악 검색하기", "플리 불러오기", "최근", "자동 재생: 끔"}
+    assert set(buttons(layout)) == {"음악 검색하기", "플리 불러오기", "플리 저장", "최근", "자동 재생: 끔"}
     assert layout.is_persistent()
 
 
@@ -141,31 +131,24 @@ async def test_playing_panel_shows_track_progress_and_controls(stage):
     layout = stage.panel.render(stage.guild.id)
     body = texts(layout)
     assert "### 음악 재생 중" in body and "[곡1](https://www.youtube.com/watch?v=id000000001)" in body
-    assert "`0:00` ▱" in body and "`3:20`" in body
+    assert "▰" not in body and "▱" not in body  # 진행 바는 없다
+    assert "⏱ <t:" in body and ":R> 끝 (3:20)" in body
     assert "<@42>" in body and "<#10>" in body and "원본 그대로 전달" in body
-    assert ":R> 끝" in body and "다음 곡: 가수 - 곡2 · 외 1곡" in body
+    assert "다음 곡: 가수 - 곡2 · 외 1곡" in body
 
     labels = buttons(layout)
     assert set(labels) == {
         "이전", "일시정지", "스킵", "반복: 끔", "정지",
-        "대기열", "구간 이동", "셔플", "자동 재생: 끔", "음악 검색하기",
-        "플리 저장", "플리 불러오기", "최근", "나가기",
+        "대기열", "구간 이동", "셔플", "자동 재생: 끔", "음악 검색하기", "최근",
     }
     assert labels["이전"].disabled  # 아직 들은 곡이 없다
-    for unwanted in ("가사", "사용법", "인기차트", "빌보드", "매드무비"):
+    for unwanted in ("가사", "사용법", "인기차트", "빌보드", "매드무비", "나가기", "플리"):
         assert not any(unwanted in label for label in labels)
     gallery = [item for item in layout.walk_children() if isinstance(item, discord.ui.MediaGallery)]
     assert gallery and gallery[0].items[0].media.url == "https://i.ytimg.com/1.jpg"
     assert layout.is_persistent() and layout.total_children_count <= 40
     await stage.bot.players.destroy(stage.guild.id)
     assert player.current is None
-
-
-async def test_progress_bar_on_the_panel_follows_the_playback_position(stage):
-    player = await start_playing(stage, 1)
-    player._position_base = 100.0  # 1분 40초 지점을 재생 중인 것처럼
-    assert "`1:40` " + "▰" * 10 + "▱" * 10 + " `3:20`" in texts(stage.panel.render(stage.guild.id))
-    await stage.bot.players.destroy(stage.guild.id)
 
 
 async def test_registered_layout_covers_every_panel_button(stage):
@@ -175,7 +158,7 @@ async def test_registered_layout_covers_every_panel_button(stage):
     playing = {b.custom_id for b in buttons(stage.panel.render(stage.guild.id)).values()}
     await stage.bot.players.destroy(stage.guild.id)
     idle = {b.custom_id for b in buttons(stage.panel.render(stage.guild.id)).values()}
-    assert playing | idle <= registered and len(registered) == 14
+    assert playing | idle <= registered and len(registered) == 13
     assert not any(b.disabled for b in buttons(PanelLayout(stage.panel, everything=True)).values())
 
 
@@ -233,7 +216,7 @@ async def test_people_outside_the_voice_channel_cannot_control(stage):
         id=7, display_name="다른 사람", voice=SimpleNamespace(channel=FakeVoiceChannel(20)),
         guild_permissions=discord.Permissions.none(),
     )
-    for key in ("pause", "skip", "stop", "shuffle", "loop", "prev", "leave", "seek", "plsave", "autoplay"):
+    for key in ("pause", "skip", "stop", "shuffle", "loop", "prev", "seek", "autoplay"):
         click = interaction_for(stage, outsider)
         await stage.panel.on_panel_button(key, click)
         assert "들어와 있어야" in error_text(click), key
@@ -266,14 +249,6 @@ async def test_autoplay_can_be_set_before_anything_plays(stage):
     await stage.panel.on_panel_button("autoplay", click)
     assert stage.bot.store.get_autoplay(stage.guild.id) is True
     assert "자동 재생: 켬" in buttons(last_layout(click))
-
-
-async def test_leave_button_disconnects(stage):
-    await start_playing(stage, 1)
-    click = interaction_for(stage)
-    await stage.panel.on_panel_button("leave", click)
-    assert stage.bot.players.get(stage.guild.id) is None
-    assert click.response.calls[0][0] == "defer"
 
 
 # ---------------------------------------------------------------- 검색
@@ -427,20 +402,47 @@ async def test_queue_screen_refuses_changes_from_outside_the_voice_channel(stage
 # ---------------------------------------------------------------- 플레이리스트
 
 
-async def test_playlist_is_saved_from_the_panel_and_loaded_back(stage):
+async def wait_for_title(player, title):
+    async with asyncio.timeout(3):
+        while player.current is None or player.current.title != title or player.current_plan is None:
+            await asyncio.sleep(0.01)
+
+
+async def test_playlist_is_saved_from_the_main_screen_and_loaded_back(stage):
     player = await start_playing(stage, 1, 2, 3)
-    click = interaction_for(stage)
+    player.skip()
+    await wait_for_title(player, "곡2")
+    player.previous()  # 다시 들은 곡은 한 번만 저장된다
+    await wait_for_title(player, "곡1")
+    player.skip()
+    await wait_for_title(player, "곡2")
+    player.skip()
+    await wait_for_title(player, "곡3")
+    player.stop()
+    async with asyncio.timeout(3):
+        while player.current is not None:
+            await asyncio.sleep(0.01)
+    assert set(buttons(stage.panel.render(stage.guild.id))) >= {"플리 저장", "플리 불러오기"}  # 메인 화면
+
+    nobody = SimpleNamespace(id=9, display_name="밖", voice=None, guild_permissions=discord.Permissions.none())
+    click = interaction_for(stage, nobody)  # 저장은 음성 채널에 없어도 된다
     await stage.panel.on_panel_button("plsave", click)
     modal = click.response.calls[0][1]["modal"]
-    assert isinstance(modal, PlaylistSaveModal)
+    assert isinstance(modal, PlaylistSaveModal) and "방금 들은 3곡" in modal.name.placeholder
     submit = interaction_for(stage)
     modal.name._value = "드라이브"
     await modal.on_submit(submit)
     assert "드라이브" in submit.response.calls[0][1]["embed"].description
 
     saved = stage.bot.store.get_playlist(stage.guild.id, "드라이브")
-    assert saved.track_count == 3 and saved.owner_id == 42  # 지금 곡 + 대기열
+    assert saved.track_count == 3 and saved.owner_id == 42
+    assert [t.title for t in stage.bot.store.playlist_tracks(saved.id)] == ["곡1", "곡2", "곡3"]
     await stage.bot.players.destroy(stage.guild.id)
+
+    # 음성 채널에서 나간 뒤에도 방금 들은 곡을 저장할 수 있다
+    click = interaction_for(stage)
+    await stage.panel.on_panel_button("plsave", click)
+    assert "방금 들은 3곡" in click.response.calls[0][1]["modal"].name.placeholder
 
     click = interaction_for(stage)
     await stage.panel.on_panel_button("plload", click)
@@ -497,6 +499,19 @@ async def test_only_the_owner_or_a_manager_may_delete_a_playlist(stage):
     assert not buttons(view)["삭제"].disabled
     await view.delete(interaction_for(stage, manager))
     assert stage.bot.store.list_playlists(stage.guild.id) == []
+    await stage.bot.players.destroy(stage.guild.id)
+
+
+async def test_save_button_explains_when_nothing_was_played(stage):
+    click = interaction_for(stage)
+    await stage.panel.on_panel_button("plsave", click)
+    assert "저장할 곡이 없습니다" in error_text(click)
+
+
+async def test_slash_save_while_playing_keeps_the_current_track_and_queue(stage):
+    await start_playing(stage, 1, 2, 3)
+    playlist, _ = stage.music.save_playlist(stage.guild, stage.member, "지금 대기열")
+    assert [t.title for t in stage.bot.store.playlist_tracks(playlist.id)] == ["곡1", "곡2", "곡3"]
     await stage.bot.players.destroy(stage.guild.id)
 
 
@@ -613,45 +628,8 @@ async def test_refresh_recreates_a_missing_or_old_format_panel(stage, channel):
     assert channel.log == [("edit", old)]
 
 
-async def test_old_panel_message_is_replaced_only_while_music_plays(stage, channel):
-    old = message_id_aged(seconds=panel_module.PANEL_MAX_AGE + 60)
-    stage.bot.store.set_panel(stage.guild.id, channel.id, old)
-    await stage.panel._refresh(stage.guild.id)
-    assert channel.log == [("edit", old)]  # 아무것도 재생하지 않을 때는 그대로 고친다
-
-    await start_playing(stage, 1)
-    channel.log.clear()
-    await stage.panel._refresh(stage.guild.id)
-    assert channel.log == [("delete", old), ("send", True)]
-    assert stage.bot.store.get_panel(stage.guild.id).message_id == channel.next_id
-    await stage.bot.players.destroy(stage.guild.id)
-
-
 async def test_deleted_channel_clears_the_setting(stage, channel):
     stage.bot.store.set_panel(stage.guild.id, 999, message_id_aged(seconds=5))
     stage.panel._channel_ids.add(999)
     await stage.panel._refresh(stage.guild.id)
     assert stage.bot.store.get_panel(stage.guild.id) is None and 999 not in stage.panel._channel_ids
-
-
-async def test_progress_tick_refreshes_only_panels_that_are_playing(stage, channel, monkeypatch):
-    scheduled: list[int] = []
-    monkeypatch.setattr(stage.panel, "schedule_refresh", scheduled.append)
-    stage.bot.store.set_panel(stage.guild.id, channel.id, message_id_aged(seconds=5))
-
-    await stage.panel.progress_tick.coro(stage.panel)
-    assert scheduled == []  # 재생 중이 아니다
-
-    player = await start_playing(stage, 1)
-    await stage.panel.progress_tick.coro(stage.panel)
-    assert scheduled == [stage.guild.id]
-
-    player.pause()
-    await stage.panel.progress_tick.coro(stage.panel)
-    assert scheduled == [stage.guild.id]  # 일시정지 중에는 바가 움직이지 않으니 고치지 않는다
-    player.resume()
-
-    stage.channel.members = [SimpleNamespace(bot=True)]  # 듣는 사람이 없다
-    await stage.panel.progress_tick.coro(stage.panel)
-    assert scheduled == [stage.guild.id]
-    await stage.bot.players.destroy(stage.guild.id)
