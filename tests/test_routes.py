@@ -24,6 +24,8 @@ def test_error_classification():
     assert classify_error("ERROR: [youtube] x: Private video. Sign in if you've been granted access") == "video"
     assert classify_error("ERROR: [youtube] x: Video unavailable. This video is not available in your country") == "video"
     assert classify_error("ERROR: something new") == "unknown"
+    # 이유 없는 '사용할 수 없음'은 경로 탓일 수 있으므로 다른 경로도 시도한다.
+    assert classify_error("ERROR: [youtube] x: Video unavailable") == "unknown"
     # 요청 제한 문구는 '사용할 수 없음'처럼 보여도 경로 문제다.
     assert classify_error("Video unavailable. This content isn't available, try again later.") == "route"
 
@@ -214,3 +216,16 @@ def test_fallback_can_be_disabled_and_reports_block_when_nothing_works(blocked_y
     with pytest.raises(SourceError, match="차단"):
         blocked_youtube.extract_stream("https://www.youtube.com/watch?v=abc123def45")
     assert all(client is None for _, client in ClientAwareYDL.attempts)
+
+
+def test_expired_cookies_are_noticed_and_mentioned(youtube):
+    class ExpiredCookieYDL(FakeYDL):
+        def __init__(self, opts):
+            super().__init__(opts)
+            opts["logger"].warning("The provided YouTube account cookies are no longer valid. They have likely been rotated")
+
+    youtube_module.yt_dlp.YoutubeDL = ExpiredCookieYDL
+    FakeYDL.outcomes = {"http://warp:1080": BOT_CHECK, None: BOT_CHECK}
+    with pytest.raises(SourceError, match="쿠키가 만료"):
+        youtube.extract_stream("https://www.youtube.com/watch?v=abc123def45")
+    assert youtube.cookies_expired

@@ -36,7 +36,6 @@ _ROUTE_MARKERS = (
 # 영상 자체의 문제. 다른 경로로 바꿔도 소용없다.
 _VIDEO_MARKERS = (
     "private video",
-    "video unavailable",
     "has been removed",
     "removed by the uploader",
     "has been terminated",

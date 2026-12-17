@@ -22,5 +22,7 @@ COPY --chown=bot:bot hqbot ./hqbot
 COPY --chown=bot:bot docker-entrypoint.sh .
 RUN mkdir -p /app/data
 
-VOLUME ["/app/data"]
+# 시작 스크립트가 data 폴더의 소유자를 맞춘 뒤 bot 계정으로 내려가서 실행한다.
+# (호스트의 ./data 를 Docker 가 root 소유로 만들어도 봇이 쓸 수 있게 하기 위함)
+USER root
 ENTRYPOINT ["sh", "/app/docker-entrypoint.sh"]

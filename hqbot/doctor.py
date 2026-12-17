@@ -39,13 +39,14 @@ def _version(package: str) -> str:
         return "없음"
 
 
-def check_environment() -> bool:
+def check_environment(config: Config) -> bool:
     ffmpeg = shutil.which("ffmpeg") is not None
     runtime = "deno" if shutil.which("deno") else ("node" if shutil.which("node") else None)
     print("[환경]")
     print(f"  ffmpeg: {'있음' if ffmpeg else '없음 → 설치 필요'}")
     print(f"  JavaScript 런타임: {runtime or '없음 → Deno 설치 필요'}")
     print(f"  yt-dlp {_version('yt-dlp')} · discord.py {_version('discord.py')} · davey {_version('davey')}")
+    print(f"  쿠키: {config.ytdlp_cookies_file + ' 사용' if config.ytdlp_cookies_file else '사용 안 함'}")
     return ffmpeg and runtime is not None
 
 
@@ -157,6 +158,8 @@ def check_route(config: Config, route: Route, tracks: list[tuple[str, str]]) -> 
             result = f"실패 ({type(exc).__name__}: {str(exc)[:80]})"
         stream_ok = result.startswith("정상")
         print(f"  스트림 수신{'(우회 소스)' if first is None else ''}: {result}")
+    if youtube.cookies_expired:
+        print("  ⚠ 쿠키가 만료되었습니다. 새로 내보내서 교체해 주세요.")
     return RouteResult(passed, degraded, stream_ok, len(tracks))
 
 
@@ -169,7 +172,7 @@ def main() -> int:
 
     logging.basicConfig(level=logging.ERROR)  # 경로별 경고는 아래 표로 대신 보여준다
     print("HQ 뮤직봇 점검\n")
-    environment_ok = check_environment()
+    environment_ok = check_environment(config)
 
     routes = YouTube(config).routes.ordered()
     print(f"\n[점검할 곡] 경로 순서: {' → '.join(r.label for r in routes)}")
@@ -197,7 +200,13 @@ def main() -> int:
         print("\n고음질 소스는 모든 경로에서 막혀 있고, 음질이 낮은 우회 소스로만 재생됩니다.")
         print("README 의 '유튜브 차단 대응'에서 WARP 나 프록시 경로를 추가해 주세요.")
         return 2
-    print("\n모든 경로가 막혀 있습니다. README 의 '유튜브 차단 대응'을 확인해 주세요.")
+    print("\n모든 경로가 막혀 있습니다. 아래 중 하나가 필요합니다. (README 의 '유튜브 차단 대응' 참고)")
+    if config.ytdlp_cookies_file:
+        print("  - 쿠키를 새로 내보내 교체 (만료되었거나 계정이 제한되었을 수 있음)")
+    else:
+        print("  - 쿠키 파일 설정: 별도 구글 계정의 유튜브 쿠키를 data/cookies.txt 로 저장하고")
+        print("    .env 에 YTDLP_COOKIES_FILE=data/cookies.txt 추가")
+    print("  - 가정용 회선을 거치는 HTTP 프록시를 .env 의 YTDLP_PROXY 에 설정")
     return 3
 
 

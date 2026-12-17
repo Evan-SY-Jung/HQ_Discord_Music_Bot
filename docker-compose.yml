@@ -39,10 +39,13 @@ services:
       - net.ipv6.conf.all.disable_ipv6=0
       - net.ipv4.conf.all.src_valid_mark=1
     volumes:
-      # WARP 등록 정보. 이 폴더를 지우고 다시 시작하면 새 IP로 다시 등록된다.
-      - ./data/warp:/var/lib/cloudflare-warp
+      # WARP 등록 정보. 지우고 다시 시작하면 새로 등록된다(README 참고).
+      - warp-data:/var/lib/cloudflare-warp
     logging:
       driver: json-file
       options:
         max-size: "5m"
         max-file: "2"
+
+volumes:
+  warp-data:

@@ -24,6 +24,9 @@ FALLBACK_FORMAT = "bestaudio[protocol=https]/best[protocol=https]/bestaudio/best
 
 
 class _QuietLogger:
+    def __init__(self, owner: "YouTube | None" = None) -> None:
+        self._owner = owner
+
     def debug(self, msg: str) -> None:
         pass
 
@@ -31,6 +34,10 @@ class _QuietLogger:
         pass
 
     def warning(self, msg: str) -> None:
+        if self._owner is not None and "cookies are no longer valid" in msg:
+            if not self._owner.cookies_expired:
+                log.warning("유튜브 쿠키가 만료되었습니다. 새로 내보내서 교체해 주세요.")
+            self._owner.cookies_expired = True
         log.debug("yt-dlp: %s", msg)
 
     def error(self, msg: str) -> None:
@@ -77,12 +84,13 @@ class YouTube:
         self.routes: RouteBook = build_routes(
             list(config.route_order), config.ytdlp_proxy, config.warp_proxy, config.route_cooldown
         )
+        self.cookies_expired = False
 
     def _options(self, route: Route | None = None, **overrides: Any) -> dict[str, Any]:
         opts: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
-            "logger": _QuietLogger(),
+            "logger": _QuietLogger(self),
             "noplaylist": True,
             "skip_download": True,
             "socket_timeout": 15,
@@ -133,6 +141,8 @@ class YouTube:
             raise SourceError(message) from error
         if len(self.routes) > 1:
             message += f" (시도한 경로: {', '.join(r.label for r in self.routes.ordered(avoid))})"
+        if self.cookies_expired:
+            message += " 설정한 쿠키가 만료되었습니다. 새로 내보내서 교체해 주세요."
         raise RouteBlockedError(message) from error
 
     def _extract_with_fallback_clients(

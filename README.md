@@ -145,30 +145,40 @@ docker compose run --rm bot python -m hqbot.doctor
 
 WARP 경로의 "출구 IP"에 `WARP 켜짐`이 보여야 WARP를 거치고 있는 것입니다.
 
-### WARP가 막히거나 켜지지 않을 때
+### WARP도 막혔을 때
 
-- **새 IP로 다시 등록**: `docker compose stop warp && sudo rm -rf data/warp && docker compose up -d warp`
-- **`open tun: Operation not permitted`**: 서버에서 `sudo modprobe tun` 후 다시 시작합니다.
-- **끄기**: `.env`에서 `COMPOSE_PROFILES`와 `WARP_PROXY` 줄을 지웁니다.
+점검에서 WARP와 직접 연결이 모두 "사용 불가"로 나오면 아래 둘 중 하나가 필요합니다.
 
-WARP 컨테이너는 Cloudflare 공식 WARP 클라이언트를 담은 [caomingjun/warp](https://github.com/cmj2002/warp-docker) 이미지를 씁니다. 포트를 바깥에 열지 않아 봇 컨테이너에서만 접근할 수 있습니다. WARP IP도 유튜브가 막을 수 있으므로 확실한 보장은 아닙니다.
+**방법 1: 쿠키 파일 (무료, 10분)**
 
-### 가장 확실한 방법: 가정용 회선
+로그인한 계정의 쿠키를 주면 유튜브가 봇 확인을 건너뜁니다. 데이터센터 IP에서 쓰인 계정은 유튜브가 일시 또는 영구 제한할 수 있으므로 **본 계정이 아닌 새 구글 계정**을 만들어 쓰세요.
 
-유튜브는 가정용 IP를 가장 신뢰합니다. WARP로 부족하면 `YTDLP_PROXY`에 가정용 회선을 거치는 HTTP 프록시를 넣으세요. 이 경로가 가장 먼저 쓰입니다.
+1. PC 브라우저에 쿠키 내보내기 확장 프로그램을 설치하고, 시크릿 창에서도 쓸 수 있게 허용합니다.
+2. **시크릿 창**을 열어 새 계정으로 유튜브에 로그인합니다.
+3. 같은 탭에서 `https://www.youtube.com/robots.txt`로 이동한 뒤, 확장 프로그램으로 `youtube.com` 쿠키를 Netscape 형식 `cookies.txt`로 저장합니다.
+4. 시크릿 창을 닫습니다. 이 로그인 세션을 브라우저에서 다시 열지 않아야 쿠키가 오래 유지됩니다.
+5. 파일을 서버의 `data/cookies.txt`로 옮기고 `.env`에 `YTDLP_COOKIES_FILE=data/cookies.txt`를 추가합니다.
+6. `docker compose run --rm bot python -m hqbot.doctor`로 다시 점검합니다.
 
+쿠키는 시간이 지나면 만료됩니다. 만료되면 봇이 "쿠키가 만료되었습니다"라고 알려주니 같은 방법으로 다시 내보내면 됩니다.
+
+**방법 2: 가정용 회선 (가장 확실)**
+
+유튜브는 가정용 IP를 가장 신뢰합니다. `YTDLP_PROXY`에 가정용 회선을 거치는 HTTP 프록시를 넣으면 이 경로가 가장 먼저 쓰입니다.
+
+- **봇을 집 PC에서 실행**: 서버 대신 집에 항상 켜 둔 PC에서 이 봇을 돌리면 프록시 없이 직접 연결로 됩니다.
+- **집 PC/공유기를 프록시로**: 집 기기에 HTTP 프록시를 띄우고 VPN(Tailscale, WireGuard 등)으로 서버와 연결합니다.
 - **유료 주거용(residential) 프록시**: 사용량(GB)만큼 과금됩니다. 음악은 1시간에 약 60~70MB를 씁니다. 재생 도중 IP가 바뀌면 끊기므로 "고정(sticky) 세션"을 지원하는 상품이어야 합니다.
-- **집 PC/공유기를 프록시로**: 집에 항상 켜 둔 기기에 HTTP 프록시를 띄우고 VPN(Tailscale, WireGuard 등)으로 서버와 연결하면 무료입니다.
 - 데이터센터 프록시는 서버 IP와 같은 종류라 효과가 없습니다.
 - SOCKS 프록시는 지원하지 않습니다. (ffmpeg가 HTTP 프록시만 쓸 수 있음)
 
-### 쿠키 (보조 수단)
+### WARP 관리
 
-연령 제한 영상에는 쿠키가 필요합니다. 차단 대응으로는 효과가 일정하지 않고, 데이터센터 IP에서 쓰인 계정은 유튜브가 제한할 수 있어 본 계정이 아닌 별도 계정을 써야 합니다.
+- **새로 등록**: `docker compose rm -sf warp && docker volume rm hq_discord_music_bot_warp-data && docker compose up -d warp`
+- **`open tun: Operation not permitted`**: 서버에서 `sudo modprobe tun` 후 다시 시작합니다.
+- **끄기**: `.env`에서 `COMPOSE_PROFILES`와 `WARP_PROXY` 줄을 지웁니다.
 
-1. 브라우저 시크릿 창에서 유튜브에 로그인합니다.
-2. 쿠키 내보내기 확장 프로그램으로 `youtube.com` 쿠키를 Netscape 형식 `cookies.txt`로 저장하고 시크릿 창을 닫습니다.
-3. 파일을 서버의 `data/cookies.txt`에 두고 `.env`에 `YTDLP_COOKIES_FILE=data/cookies.txt`를 넣은 뒤 재시작합니다.
+WARP 컨테이너는 Cloudflare 공식 WARP 클라이언트를 담은 [caomingjun/warp](https://github.com/cmj2002/warp-docker) 이미지를 씁니다. 포트를 바깥에 열지 않아 봇 컨테이너에서만 접근할 수 있습니다. WARP IP도 유튜브가 막는 경우가 있어 보장되는 방법은 아닙니다.
 
 ### yt-dlp 최신 유지
 
