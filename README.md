@@ -141,6 +141,82 @@ Docker 없이 실행할 때는 `.env`의 `COMPOSE_PROFILES`, `WARP_PROXY` 두 �
 | `MAX_QUEUE_SIZE` | `1000` | 대기열 최대 길이 |
 | `YTMUSIC_LANGUAGE` | `ko` | 유튜브 뮤직 검색 결과 언어 |
 | `YTDLP_AUTO_UPDATE` | `true` | (Docker) 시작할 때 yt-dlp를 최신으로 올림 |
+| `DASHBOARD_DOMAIN` | 없음 | 웹 대시보드 주소(도메인만). 넣으면 대시보드가 켜짐 |
+| `DISCORD_CLIENT_SECRET` | 없음 | 대시보드 디스코드 로그인용 Client Secret |
+| `DASHBOARD_GUILD_ID` | `DEV_GUILD_ID` | 대시보드를 쓸 서버 |
+
+## 웹 대시보드
+
+서버 멤버가 디스코드로 로그인해서 저장된 플레이리스트를 보는 웹사이트입니다. 플리 추가·수정·삭제와 좋아요·싫어요는 다음 업데이트에서 붙습니다.
+
+- 로그인하지 않으면 로그인 화면만 보입니다. 로그인해도 이 서버 멤버가 아니면 아무것도 볼 수 없습니다.
+- 서버를 나간 사람은 10분 안에 접근이 막힙니다. 로그인은 30일 동안 유지됩니다.
+- 웹 서버는 봇과 같은 프로그램 안에서 돌고, Caddy가 HTTPS 인증서를 자동으로 받고 갱신합니다. 대시보드에 문제가 생겨도 봇 재생은 그대로 동작합니다.
+
+### 켜는 방법
+
+**1. 도메인 연결 (GoDaddy)**
+
+GoDaddy → 내 도메인 → DNS 관리에서 레코드를 추가합니다.
+
+| 유형 | 이름 | 값 |
+|---|---|---|
+| A | `music` (쓰고 싶은 이름) | OVH 서버의 IP |
+
+몇 분 뒤 서버에서 `getent hosts music.내도메인` 을 실행해 서버 IP가 나오면 연결된 것입니다.
+
+**2. 포트 열기**
+
+HTTPS 인증서를 받으려면 80, 443 포트가 열려 있어야 합니다.
+
+```bash
+sudo ufw allow 80,443/tcp   # ufw 를 쓰는 경우
+```
+
+OVH 관리 화면에서 Edge Network Firewall을 켜 두었다면 거기서도 80, 443을 허용하세요.
+
+**3. 디스코드 개발자 포털**
+
+[개발자 포털](https://discord.com/developers/applications)에서 이 봇의 애플리케이션 → **OAuth2** 로 갑니다.
+
+1. **Redirects** 에 `https://music.내도메인/auth/callback` 을 추가하고 저장합니다.
+2. **Client Secret** 의 Reset Secret 을 눌러 값을 복사합니다. 이 값은 비밀번호와 같으니 채팅이나 깃허브에 올리지 마세요.
+
+**4. 서버의 `.env`**
+
+```bash
+nano .env
+```
+
+아래 값을 넣거나 고칩니다. `DEV_GUILD_ID` 가 이미 있으면 그 서버가 대시보드 서버가 됩니다.
+
+```
+COMPOSE_PROFILES=warp,web
+DASHBOARD_DOMAIN=music.내도메인
+DISCORD_CLIENT_SECRET=복사한값
+```
+
+**5. 실행**
+
+```bash
+git pull
+sudo docker compose build
+sudo docker compose up -d
+```
+
+처음 접속할 때 인증서를 받느라 수십 초 걸릴 수 있습니다. 봇 로그에 `웹 대시보드: https://...` 줄이 보이면 켜진 것입니다.
+
+```bash
+sudo docker compose logs --tail 50 bot     # 대시보드가 켜졌는지
+sudo docker compose logs --tail 50 caddy   # 인증서 발급 문제
+```
+
+| 증상 | 확인할 것 |
+|---|---|
+| 사이트가 안 열림 | DNS 연결(1), 포트(2), `caddy` 로그 |
+| 로그인 후 디스코드에서 "redirect_uri가 올바르지 않음" | 개발자 포털 Redirects 주소가 `https://도메인/auth/callback` 과 정확히 같은지 |
+| 로그인하면 "로그인하지 못했어요" | `DISCORD_CLIENT_SECRET` 값, 봇 로그의 `대시보드 로그인 실패` 줄 |
+| 봇 로그에 `웹 대시보드를 켜지 못했습니다` | 그 줄에 적힌 빠진 설정 |
 
 ## 유튜브 차단 대응
 
@@ -275,7 +351,8 @@ hqbot/
   doctor.py       유튜브 접속 점검 도구
   cogs/music.py   슬래시 명령어
   cogs/panel.py   노래 전용 채널과 버튼 패널
-  store.py        서버별 설정, 플레이리스트, 최근 곡(SQLite)
+  store.py        서버별 설정, 플레이리스트, 최근 곡, 대시보드 로그인(SQLite)
+  web/            웹 대시보드(aiohttp): 디스코드 로그인, 멤버 확인, API, 화면 파일(static/)
 ```
 
 ### 저장 구조 (대시보드 연동용)
@@ -284,8 +361,9 @@ hqbot/
 
 | 테이블 | 열 |
 |---|---|
-| `playlists` | `id`, `guild_id`, `owner_id`, `owner_name`, `name`(서버 안에서 유일), `created_at`, `updated_at` |
+| `playlists` | `id`, `guild_id`, `owner_id`, `owner_name`, `name`(서버 안에서 유일), `description`, `created_at`, `updated_at` |
 | `playlist_tracks` | `playlist_id`, `position`(1부터, 플레이리스트 안에서 유일), `title`, `artist`, `duration`(초), `video_id`(유튜브 영상 ID), `page_url`, `thumbnail` |
+| `playlist_votes` | `playlist_id`, `user_id`, `value`(1 좋아요 / -1 싫어요), `created_at` |
 | `recent_tracks` | `guild_id`, `video_id`, `title`, `artist`, `duration`, `thumbnail`, `played_at` |
 | `guild_settings` | `guild_id`, `channel_id`, `panel_message_id`, `autoplay` |
 

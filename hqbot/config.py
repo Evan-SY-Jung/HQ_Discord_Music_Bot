@@ -37,6 +37,23 @@ def _str(name: str) -> str | None:
     return raw or None
 
 
+def _dashboard_url() -> str | None:
+    """DASHBOARD_URL(직접 지정) 또는 DASHBOARD_DOMAIN(https 로 만든다)."""
+    url = _str("DASHBOARD_URL")
+    if url:
+        url = url.rstrip("/")
+        if not (url.startswith("https://") or url.startswith("http://localhost") or url.startswith("http://127.0.0.1")):
+            raise RuntimeError("DASHBOARD_URL 은 https:// 주소여야 합니다(로컬 테스트용 http://localhost 만 예외).")
+        return url
+    domain = _str("DASHBOARD_DOMAIN")
+    if not domain:
+        return None
+    domain = domain.removeprefix("https://").removeprefix("http://").strip("/")
+    if "/" in domain or not domain:
+        raise RuntimeError("DASHBOARD_DOMAIN 에는 music.example.com 처럼 주소만 넣어 주세요.")
+    return f"https://{domain}"
+
+
 @dataclass(frozen=True)
 class Config:
     token: str
@@ -60,10 +77,30 @@ class Config:
     ytmusic_premium: bool
     max_download_minutes: int
     ytmusic_language: str
+    # 웹 대시보드. dashboard_url 이 있으면 켜진다.
+    dashboard_url: str | None = None
+    dashboard_guild_id: int | None = None
+    discord_client_id: int | None = None  # 비워 두면 봇의 애플리케이션 ID
+    discord_client_secret: str | None = None
+    web_host: str = "127.0.0.1"
+    web_port: int = 8080
 
     @property
     def cache_dir(self) -> Path:
         return self.data_dir / "cache"
+
+    @property
+    def dashboard_enabled(self) -> bool:
+        return bool(self.dashboard_url)
+
+    def dashboard_problems(self) -> list[str]:
+        """대시보드를 켜는 데 빠진 설정."""
+        problems = []
+        if not self.discord_client_secret:
+            problems.append("DISCORD_CLIENT_SECRET 이 비어 있습니다")
+        if not self.dashboard_guild_id:
+            problems.append("DASHBOARD_GUILD_ID(또는 DEV_GUILD_ID)가 비어 있습니다")
+        return problems
 
     @classmethod
     def from_env(cls, *, require_token: bool = True) -> "Config":
@@ -108,6 +145,9 @@ class Config:
             )
 
         dev_guild = _str("DEV_GUILD_ID")
+        dashboard_url = _dashboard_url()
+        dashboard_guild = _str("DASHBOARD_GUILD_ID") or dev_guild
+        client_id = _str("DISCORD_CLIENT_ID")
         return cls(
             token=token,
             dev_guild_id=int(dev_guild) if dev_guild else None,
@@ -131,4 +171,10 @@ class Config:
             ytmusic_premium=_bool("YTMUSIC_PREMIUM", False),
             max_download_minutes=max(1, _int("MAX_DOWNLOAD_MINUTES", 30)),
             ytmusic_language=_str("YTMUSIC_LANGUAGE") or "ko",
+            dashboard_url=dashboard_url,
+            dashboard_guild_id=int(dashboard_guild) if dashboard_guild else None,
+            discord_client_id=int(client_id) if client_id else None,
+            discord_client_secret=_str("DISCORD_CLIENT_SECRET"),
+            web_host=_str("WEB_HOST") or "127.0.0.1",
+            web_port=_int("WEB_PORT", 8080),
         )

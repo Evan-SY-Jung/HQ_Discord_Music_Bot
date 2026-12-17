@@ -8,6 +8,7 @@ from importlib import metadata
 
 import aiohttp
 import discord
+from aiohttp import web
 from discord.ext import commands
 
 from . import __version__
@@ -78,6 +79,7 @@ class HQBot(commands.Bot):
         self.session: aiohttp.ClientSession | None = None
         self.spotify: Spotify | None = None
         self.resolver: Resolver | None = None
+        self.dashboard: web.AppRunner | None = None
 
     async def setup_hook(self) -> None:
         # trust_env: 시스템에 HTTPS_PROXY 가 설정되어 있으면 yt-dlp 와 똑같이 따른다.
@@ -90,6 +92,13 @@ class HQBot(commands.Bot):
 
         await self.add_cog(Music(self))
         await self.add_cog(Panel(self))
+
+        from .web import start_dashboard
+
+        try:
+            self.dashboard = await start_dashboard(self)
+        except Exception:
+            log.exception("웹 대시보드를 시작하지 못했습니다. 봇은 그대로 동작합니다.")
 
         if self.config.dev_guild_id:
             guild = discord.Object(id=self.config.dev_guild_id)
@@ -109,6 +118,8 @@ class HQBot(commands.Bot):
             log.warning(warning)
 
     async def close(self) -> None:
+        if self.dashboard is not None:
+            await self.dashboard.cleanup()
         await self.players.close_all()
         if self.session is not None:
             await self.session.close()

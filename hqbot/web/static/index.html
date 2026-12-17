@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <title>HQ Music</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/">
+      <span class="brand-mark" aria-hidden="true">♪</span>
+      <span class="brand-text">HQ Music</span>
+      <span class="brand-guild" id="guild-name"></span>
+    </a>
+    <div class="account" id="account"></div>
+  </header>
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="내 플리"></aside>
+    <main class="content" id="content" tabindex="-1"></main>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

@@ -4,6 +4,10 @@ services:
     container_name: hq-music-bot
     restart: unless-stopped
     env_file: .env
+    environment:
+      # 대시보드 웹 서버를 같은 Docker 네트워크의 caddy 에게만 연다(바깥 포트는 열지 않는다).
+      - WEB_HOST=0.0.0.0
+      - WEB_PORT=8080
     depends_on:
       warp:
         condition: service_started
@@ -47,5 +51,32 @@ services:
         max-size: "5m"
         max-file: "2"
 
+  # 웹 대시보드의 HTTPS. 인증서를 자동으로 받고 갱신한다.
+  # .env 의 COMPOSE_PROFILES 에 web 을 넣고 DASHBOARD_DOMAIN 을 설정하면 켜진다.
+  caddy:
+    image: caddy:2
+    container_name: hq-caddy
+    profiles: ["web"]
+    restart: unless-stopped
+    depends_on:
+      - bot
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      - DASHBOARD_DOMAIN=${DASHBOARD_DOMAIN:-}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
 volumes:
   warp-data:
+  caddy-data:
+  caddy-config:

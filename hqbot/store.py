@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -17,6 +19,8 @@ RECENT_LIMIT = 25
 PLAYLIST_NAME_MAX = 40
 PLAYLIST_TRACK_MAX = 500
 PLAYLISTS_PER_GUILD_MAX = 100
+SESSION_SECONDS = 30 * 24 * 3600  # 대시보드 로그인 유지 기간
+COVER_IMAGES = 4
 
 
 class PlaylistError(Exception):
@@ -33,6 +37,22 @@ class Playlist:
     track_count: int
     total_seconds: int
     updated_at: float
+    description: str = ""
+    likes: int = 0
+    dislikes: int = 0
+
+
+@dataclass(frozen=True)
+class WebSession:
+    """대시보드 로그인 상태."""
+
+    user_id: int
+    user_name: str  # 디스코드 사용자 이름
+    display_name: str  # 서버 별명(없으면 전체 표시 이름)
+    avatar_url: str | None
+    member: bool  # 마지막으로 확인했을 때 서버 멤버였는지
+    checked_at: float
+    expires_at: float
 
 
 @dataclass(frozen=True)
@@ -66,6 +86,7 @@ class Store:
                 name TEXT NOT NULL,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
                 UNIQUE (guild_id, name)
             );
             CREATE TABLE IF NOT EXISTS playlist_tracks (
@@ -89,9 +110,34 @@ class Store:
                 played_at REAL NOT NULL,
                 PRIMARY KEY (guild_id, video_id)
             );
+            CREATE TABLE IF NOT EXISTS playlist_votes (
+                playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL,
+                value INTEGER NOT NULL CHECK (value IN (-1, 1)),
+                created_at REAL NOT NULL,
+                PRIMARY KEY (playlist_id, user_id)
+            );
+            CREATE TABLE IF NOT EXISTS web_sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                user_name TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                avatar_url TEXT,
+                member INTEGER NOT NULL,
+                created_at REAL NOT NULL,
+                checked_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            );
             """
         )
+        self._migrate()
         self._db.commit()
+
+    def _migrate(self) -> None:
+        """예전 버전이 만든 파일에 새 열을 더한다."""
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(playlists)")}
+        if "description" not in columns:
+            self._db.execute("ALTER TABLE playlists ADD COLUMN description TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         self._db.close()
@@ -152,11 +198,14 @@ class Store:
         return Playlist(
             id=row[0], guild_id=row[1], owner_id=row[2], owner_name=row[3], name=row[4],
             track_count=row[5], total_seconds=row[6] or 0, updated_at=row[7],
+            description=row[8] or "", likes=row[9], dislikes=row[10],
         )
 
     _PLAYLIST_QUERY = """
         SELECT p.id, p.guild_id, p.owner_id, p.owner_name, p.name,
-               COUNT(t.position), SUM(t.duration), p.updated_at
+               COUNT(t.position), SUM(t.duration), p.updated_at, p.description,
+               (SELECT COUNT(*) FROM playlist_votes v WHERE v.playlist_id = p.id AND v.value = 1),
+               (SELECT COUNT(*) FROM playlist_votes v WHERE v.playlist_id = p.id AND v.value = -1)
         FROM playlists p LEFT JOIN playlist_tracks t ON t.playlist_id = p.id
     """
 
@@ -181,6 +230,29 @@ class Store:
             (guild_id, playlist_id),
         ).fetchone()
         return self._playlist_from_row(row) if row else None
+
+    def playlist_covers(self, playlist_ids: list[int]) -> dict[int, list[str]]:
+        """플레이리스트마다 앞쪽 곡의 앨범 표지(서로 다른 것으로 최대 4개)."""
+        covers: dict[int, list[str]] = {playlist_id: [] for playlist_id in playlist_ids}
+        if not playlist_ids:
+            return covers
+        marks = ",".join("?" * len(playlist_ids))
+        rows = self._db.execute(
+            f"SELECT playlist_id, thumbnail FROM playlist_tracks WHERE playlist_id IN ({marks}) "
+            "AND thumbnail IS NOT NULL AND thumbnail != '' ORDER BY playlist_id, position",
+            playlist_ids,
+        )
+        for playlist_id, thumbnail in rows:
+            images = covers[playlist_id]
+            if len(images) < COVER_IMAGES and thumbnail not in images:
+                images.append(thumbnail)
+        return covers
+
+    def my_vote(self, playlist_id: int, user_id: int) -> int:
+        row = self._db.execute(
+            "SELECT value FROM playlist_votes WHERE playlist_id = ? AND user_id = ?", (playlist_id, user_id)
+        ).fetchone()
+        return row[0] if row else 0
 
     def playlist_tracks(self, playlist_id: int) -> list[Track]:
         rows = self._db.execute(
@@ -295,3 +367,57 @@ class Store:
             Track(title=row[1], artist=row[2], duration=row[3], video_id=row[0], thumbnail=row[4], origin="recent")
             for row in rows
         ]
+
+    # ---------------------------------------------------------- web sessions
+
+    @staticmethod
+    def _token_hash(token: str) -> str:
+        # 파일이 새어 나가도 로그인에 쓸 수 없도록 원래 값은 저장하지 않는다.
+        return hashlib.sha256(token.encode()).hexdigest()
+
+    def create_session(
+        self, user_id: int, user_name: str, display_name: str, avatar_url: str | None, member: bool
+    ) -> str:
+        """로그인 상태를 만들고 브라우저 쿠키에 넣을 값을 돌려준다."""
+        token = secrets.token_urlsafe(32)
+        now = time.time()
+        self._db.execute(
+            "INSERT INTO web_sessions (token_hash, user_id, user_name, display_name, avatar_url, member, "
+            "created_at, checked_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (self._token_hash(token), user_id, user_name, display_name, avatar_url, int(member), now, now,
+             now + SESSION_SECONDS),
+        )
+        self._db.execute("DELETE FROM web_sessions WHERE expires_at < ?", (now,))
+        self._db.commit()
+        return token
+
+    def get_session(self, token: str | None) -> WebSession | None:
+        if not token:
+            return None
+        row = self._db.execute(
+            "SELECT user_id, user_name, display_name, avatar_url, member, checked_at, expires_at "
+            "FROM web_sessions WHERE token_hash = ?",
+            (self._token_hash(token),),
+        ).fetchone()
+        if row is None or row[6] < time.time():
+            return None
+        return WebSession(
+            user_id=row[0], user_name=row[1], display_name=row[2], avatar_url=row[3], member=bool(row[4]),
+            checked_at=row[5], expires_at=row[6],
+        )
+
+    def update_session_member(
+        self, token: str, member: bool, display_name: str | None = None, avatar_url: str | None = None
+    ) -> None:
+        """서버 멤버인지 다시 확인한 결과를 반영한다."""
+        self._db.execute(
+            "UPDATE web_sessions SET member = ?, checked_at = ?, "
+            "display_name = COALESCE(?, display_name), avatar_url = COALESCE(?, avatar_url) WHERE token_hash = ?",
+            (int(member), time.time(), display_name, avatar_url, self._token_hash(token)),
+        )
+        self._db.commit()
+
+    def delete_session(self, token: str | None) -> None:
+        if token:
+            self._db.execute("DELETE FROM web_sessions WHERE token_hash = ?", (self._token_hash(token),))
+            self._db.commit()
