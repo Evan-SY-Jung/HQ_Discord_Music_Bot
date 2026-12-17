@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 from dataclasses import replace
 from typing import Any, Iterable
 
@@ -24,6 +25,11 @@ log = logging.getLogger(__name__)
 _UNAVAILABLE_TITLES = {"[private video]", "[deleted video]", "[unavailable video]"}
 # 우회 클라이언트용 포맷: ffmpeg 가 바로 열 수 있는 일반 https 스트림을 우선한다.
 FALLBACK_FORMAT = "bestaudio[protocol=https]/best[protocol=https]/bestaudio/best"
+# 유튜브 뮤직 프리미엄 전용 256kbps 음원: 774(Opus), 141(AAC)
+PREMIUM_FORMAT = "774/141"
+PREMIUM_FORMAT_IDS = ("774", "141")
+PREMIUM_MISSES_BEFORE_PAUSE = 5
+PREMIUM_PAUSE_SECONDS = 6 * 3600
 
 
 class _QuietLogger:
@@ -89,6 +95,49 @@ class YouTube:
         )
         self.cookies_expired = False
         self.cache = AudioCache(config.cache_dir, config.cache_max_mb * 1024 * 1024)
+        self._premium_misses = 0
+        self._premium_paused_until = 0.0
+
+    @property
+    def premium_enabled(self) -> bool:
+        """프리미엄 음원을 먼저 시도할지. 프리미엄 계정의 쿠키가 있어야 의미가 있다."""
+        return bool(self._config.ytmusic_premium and self._config.ytdlp_cookies_file)
+
+    def _try_premium(self, url: str, avoid: Iterable[str], download: bool) -> tuple[dict[str, Any], Route] | None:
+        """유튜브 뮤직 클라이언트로 프리미엄 전용 256kbps 음원을 요청한다. 없으면 None.
+
+        프리미엄 음원은 그 계정의 쿠키로 유튜브 뮤직 클라이언트에 요청할 때만 나온다.
+        계정이 프리미엄이 아니면 계속 헛요청이 되므로, 연달아 실패하면 한동안 시도하지 않는다.
+        """
+        video_id = video_id_from_url(url)
+        if not self.premium_enabled or not video_id or time.monotonic() < self._premium_paused_until:
+            return None
+        route = self.routes.ordered(avoid)[0]
+        try:
+            info = self._run(
+                route,
+                f"https://music.youtube.com/watch?v={video_id}",
+                download,
+                format=PREMIUM_FORMAT,
+                extractor_args={"youtube": {"player_client": ["web_music"], "formats": ["missing_pot"]}},
+                retries=1,
+                extractor_retries=0,
+            )
+        except yt_dlp.utils.DownloadError as exc:
+            self._premium_misses += 1
+            log.debug("프리미엄 음원 없음 (%s): %s", video_id, str(exc)[:120])
+            if self._premium_misses >= PREMIUM_MISSES_BEFORE_PAUSE:
+                self._premium_paused_until = time.monotonic() + PREMIUM_PAUSE_SECONDS
+                self._premium_misses = 0
+                log.warning(
+                    "프리미엄 음원을 연달아 받지 못해 6시간 동안 일반 음원만 사용합니다. "
+                    "쿠키의 계정이 유튜브 프리미엄인지, 쿠키가 만료되지 않았는지 확인해 주세요."
+                )
+            return None
+        if not info or str(info.get("format_id")) not in PREMIUM_FORMAT_IDS:
+            return None
+        self._premium_misses = 0
+        return info, route
 
     def _options(self, route: Route | None = None, **overrides: Any) -> dict[str, Any]:
         opts: dict[str, Any] = {
@@ -213,7 +262,7 @@ class YouTube:
 
     def fetch(self, url: str, avoid: Iterable[str] = ()) -> StreamInfo:
         """재생할 음원을 준비한다(블로킹). 보관된 파일 → 내려받기 → (방송·긴 영상은) 스트리밍 순."""
-        cached = self.cache.lookup(video_id_from_url(url))
+        cached = self.cache.lookup(video_id_from_url(url), require_premium_tried=self.premium_enabled)
         if cached is not None:
             return cached
         info = self.extract_stream(url, avoid, download=True)
@@ -225,24 +274,34 @@ class YouTube:
     def extract_stream(self, url: str, avoid: Iterable[str] = (), download: bool = False) -> StreamInfo:
         """오디오 스트림 정보를 얻는다(블로킹). download=True 면 파일로 내려받아 그 경로를 돌려준다."""
         degraded = False
-        try:
-            info, route = self._extract(url, avoid, download)
-        except RouteBlockedError:
-            found = (
-                self._extract_with_fallback_clients(url, avoid, download)
-                if self._config.fallback_clients
-                else None
-            )
-            if found is None:
-                raise
-            info, route = found
-            degraded = True
+        premium = self._try_premium(url, avoid, download)
+        if premium is not None:
+            info, route = premium
+        else:
+            try:
+                info, route = self._extract(url, avoid, download)
+            except RouteBlockedError:
+                found = (
+                    self._extract_with_fallback_clients(url, avoid, download)
+                    if self._config.fallback_clients
+                    else None
+                )
+                if found is None:
+                    raise
+                info, route = found
+                degraded = True
         if info.get("_type") == "playlist":
             entries = [e for e in info.get("entries") or [] if e]
             if not entries:
                 raise SourceError("재생할 수 있는 항목이 없습니다.")
             info = entries[0]
-        return replace(stream_info_from(info), route=route.name, proxy=route.proxy, degraded=degraded)
+        return replace(
+            stream_info_from(info),
+            route=route.name,
+            proxy=route.proxy,
+            degraded=degraded,
+            premium_tried=self.premium_enabled,
+        )
 
     def search_first(self, query: str) -> Track | None:
         """유튜브 일반 검색의 첫 결과(유튜브 뮤직 검색이 실패했을 때의 대비책)."""

@@ -182,3 +182,77 @@ def test_files_outside_the_cache_folder_are_never_indexed(tmp_path):
     cache.store(outside)
     cache.store(replace(outside, local=False))
     assert cache.lookup("x") is None
+
+
+class PremiumYDL(DownloadingYDL):
+    """유튜브 뮤직 클라이언트로 요청하면 프리미엄 계정에만 256kbps Opus(774)를 주는 상황."""
+
+    account_is_premium = True
+
+    def process_ie_result(self, raw, download=True):
+        args = (self.opts.get("extractor_args") or {}).get("youtube") or {}
+        if self.opts.get("format") == "774/141":
+            self.calls.append("premium-request")
+            assert args.get("player_client") == ["web_music"]
+            if not PremiumYDL.account_is_premium:
+                raise yt_dlp.utils.DownloadError("ERROR: [youtube] x: Requested format is not available")
+            info = dict(raw, url="https://rr1.googlevideo.example/hq", acodec="opus", abr=251.0, asr=48000, format_id="774")
+            if download:
+                path = self.opts["outtmpl"]["default"] % {"id": raw["id"], "format_id": "774", "ext": "webm"}
+                Path(path).write_bytes(b"h" * 8192)
+                info["requested_downloads"] = [{"filepath": path}]
+            return info
+        return super().process_ie_result(raw, download)
+
+
+@pytest.fixture
+def premium_youtube(config, monkeypatch, tmp_path):
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("# Netscape HTTP Cookie File\n")
+    object.__setattr__(config, "ytdlp_cookies_file", str(cookies))
+    object.__setattr__(config, "ytmusic_premium", True)
+    monkeypatch.setattr(youtube_module.yt_dlp, "YoutubeDL", PremiumYDL)
+    DownloadingYDL.sessions = []
+    DownloadingYDL.download_error = None
+    DownloadingYDL.raw = {"id": "abc123def45", "extractor_key": "Youtube", "title": "Song", "duration": 200}
+    PremiumYDL.account_is_premium = True
+    return YouTube(config)
+
+
+def test_premium_account_gets_the_256k_stream_from_youtube_music(premium_youtube):
+    info = premium_youtube.fetch(URL)
+    assert (info.format_id, info.acodec, info.abr) == ("774", "opus", 251.0)
+    assert Path(info.url).name == "abc123def45.774.webm" and info.premium_tried
+    assert len(DownloadingYDL.sessions) == 1  # 일반 음원은 따로 요청하지 않는다
+
+
+def test_free_account_falls_back_to_the_normal_stream_and_stops_wasting_requests(premium_youtube):
+    PremiumYDL.account_is_premium = False
+    info = premium_youtube.fetch(URL)
+    assert info.format_id == "251" and not info.degraded and info.premium_tried
+
+    for n in range(youtube_module.PREMIUM_MISSES_BEFORE_PAUSE):
+        premium_youtube.extract_stream(f"https://www.youtube.com/watch?v=abc123def4{n}")
+    DownloadingYDL.sessions = []
+    premium_youtube.extract_stream(URL)
+    assert [c for session in DownloadingYDL.sessions for c in session.calls if c == "premium-request"] == []
+
+
+def test_songs_stored_before_premium_was_enabled_are_fetched_again(youtube, config, tmp_path, monkeypatch):
+    first = youtube.fetch(URL)               # 프리미엄을 켜기 전: 일반 음원이 보관됨
+    assert first.format_id == "251"
+
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("# Netscape HTTP Cookie File\n")
+    object.__setattr__(config, "ytdlp_cookies_file", str(cookies))
+    object.__setattr__(config, "ytmusic_premium", True)
+    monkeypatch.setattr(youtube_module.yt_dlp, "YoutubeDL", PremiumYDL)
+    PremiumYDL.account_is_premium = True
+    upgraded = YouTube(config).fetch(URL)
+    assert upgraded.format_id == "774" and upgraded.route != "cache"
+    assert YouTube(config).fetch(URL).route == "cache"   # 이후에는 보관된 프리미엄 파일을 쓴다
+
+
+def test_premium_setting_without_cookies_does_nothing(youtube, config):
+    object.__setattr__(config, "ytmusic_premium", True)
+    assert YouTube(config).premium_enabled is False

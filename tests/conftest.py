@@ -26,6 +26,7 @@ def config(tmp_path: Path) -> Config:
         route_cooldown=1800,
         fallback_clients=(),
         cache_max_mb=1024,
+        ytmusic_premium=False,
         max_download_minutes=30,
         ytmusic_language="ko",
     )

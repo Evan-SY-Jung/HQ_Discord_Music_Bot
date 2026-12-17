@@ -25,7 +25,7 @@ from .models import StreamInfo
 from .quality import ffmpeg_kwargs, plan_playback
 from .sources import SourceError
 from .sources.routes import Route, RouteBook, mask_proxy
-from .sources.youtube import YouTube
+from .sources.youtube import PREMIUM_FORMAT_IDS, YouTube
 from .sources.ytmusic import YouTubeMusic
 
 TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
@@ -49,6 +49,9 @@ def check_environment(config: Config) -> bool:
     print(f"  JavaScript 런타임: {runtime or '없음 → Deno 설치 필요'}")
     print(f"  yt-dlp {_version('yt-dlp')} · discord.py {_version('discord.py')} · davey {_version('davey')}")
     print(f"  쿠키: {config.ytdlp_cookies_file + ' 사용' if config.ytdlp_cookies_file else '사용 안 함'}")
+    if config.ytmusic_premium:
+        note = "" if config.ytdlp_cookies_file else " (쿠키가 없어 적용되지 않음)"
+        print(f"  프리미엄 음원: 켬{note}")
     return ffmpeg and runtime is not None
 
 
@@ -131,6 +134,7 @@ def check_route(config: Config, route: Route, tracks: list[tuple[str, str]]) -> 
 
     passed = 0
     degraded = 0
+    premium_hits = 0
     first: StreamInfo | None = None
     fallback: StreamInfo | None = None
     stream_ok = False
@@ -155,7 +159,9 @@ def check_route(config: Config, route: Route, tracks: list[tuple[str, str]]) -> 
             passed += 1
             first = first or info
             rate = f"{info.abr:.0f}kbps" if info.abr else "?"
-            print(f"  ✔ {name}: {(info.acodec or '?').upper()} {rate} (포맷 {info.format_id}, {how})")
+            tier = "프리미엄 " if str(info.format_id) in PREMIUM_FORMAT_IDS else ""
+            premium_hits += bool(tier)
+            print(f"  ✔ {name}: {tier}{(info.acodec or '?').upper()} {rate} (포맷 {info.format_id}, {how})")
 
         target = first or fallback
         if target is not None:
@@ -167,6 +173,8 @@ def check_route(config: Config, route: Route, tracks: list[tuple[str, str]]) -> 
             print(f"  재생 시험{'(우회 소스)' if first is None else ''}: {result}")
         if youtube.cookies_expired:
             print("  ⚠ 쿠키가 만료되었습니다. 새로 내보내서 교체해 주세요.")
+        if youtube.premium_enabled and passed and not premium_hits:
+            print("  ⚠ 프리미엄 음원(256kbps)을 받지 못했습니다. 계정이 유튜브 프리미엄인지 확인해 주세요.")
     return RouteResult(passed, degraded, stream_ok, len(tracks))
 
 

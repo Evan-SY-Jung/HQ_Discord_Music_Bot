@@ -21,7 +21,7 @@ STALE_PARTIAL_SECONDS = 60 * 60
 DEGRADED_TTL_SECONDS = 30 * 60  # 저음질 우회 소스는 잠깐만 재사용한다(차단이 풀리면 원본으로 돌아가도록)
 _META_FIELDS = (
     "acodec", "abr", "asr", "extractor", "format_id", "title", "uploader", "duration",
-    "thumbnail", "video_id", "degraded",
+    "thumbnail", "video_id", "degraded", "premium_tried",
 )
 
 
@@ -35,8 +35,11 @@ class AudioCache:
     def _meta_path(self, video_id: str) -> Path:
         return self.directory / f"{video_id}.json"
 
-    def lookup(self, video_id: str | None) -> StreamInfo | None:
-        """보관된 파일이 있으면 그 정보를 돌려준다."""
+    def lookup(self, video_id: str | None, require_premium_tried: bool = False) -> StreamInfo | None:
+        """보관된 파일이 있으면 그 정보를 돌려준다.
+
+        require_premium_tried: 프리미엄 음원을 켜기 전에 받아 둔 파일은 건너뛰어 다시 받게 한다.
+        """
         if not video_id:
             return None
         with self._lock:
@@ -53,12 +56,15 @@ class AudioCache:
                 audio.unlink(missing_ok=True)
                 meta_path.unlink(missing_ok=True)
                 return None
+            if require_premium_tried and not meta.get("premium_tried"):
+                return None
             for path in (audio, meta_path):
                 try:
                     path.touch()  # 최근에 쓴 것으로 표시
                 except OSError:
                     pass
-            fields = {key: meta.get(key) for key in _META_FIELDS if key not in ("extractor", "degraded")}
+            skip = ("extractor", "degraded", "premium_tried")
+            fields = {key: meta.get(key) for key in _META_FIELDS if key not in skip}
             return StreamInfo(
                 url=str(audio),
                 local=True,
@@ -66,6 +72,7 @@ class AudioCache:
                 size=audio.stat().st_size,
                 extractor=meta.get("extractor") or "Youtube",
                 degraded=bool(meta.get("degraded")),
+                premium_tried=bool(meta.get("premium_tried")),
                 **fields,
             )
 

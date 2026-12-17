@@ -57,6 +57,7 @@ class Config:
     route_cooldown: int
     fallback_clients: tuple[str, ...]
     cache_max_mb: int
+    ytmusic_premium: bool
     max_download_minutes: int
     ytmusic_language: str
 
@@ -127,6 +128,7 @@ class Config:
             route_cooldown=max(60, _int("ROUTE_COOLDOWN_SECONDS", 1800)),
             fallback_clients=fallback_clients,
             cache_max_mb=max(0, _int("CACHE_MAX_MB", 1024)),
+            ytmusic_premium=_bool("YTMUSIC_PREMIUM", False),
             max_download_minutes=max(1, _int("MAX_DOWNLOAD_MINUTES", 30)),
             ytmusic_language=_str("YTMUSIC_LANGUAGE") or "ko",
         )

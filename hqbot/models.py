@@ -86,6 +86,7 @@ class StreamInfo:
     degraded: bool = False  # 차단을 피하려고 음질이 낮은 우회 소스를 쓴 경우
     local: bool = False  # url 이 내려받은 파일 경로인 경우
     size: int | None = None  # 내려받은 파일 크기(바이트)
+    premium_tried: bool = False  # 프리미엄 음원을 먼저 시도한 결과인지(보관함 재사용 판단용)
 
 
 def format_duration(seconds: int | float | None) -> str:
