@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import random
 import time
 from collections import deque
@@ -54,6 +55,7 @@ class GuildPlayer:
         self._failures = 0
         self._task: asyncio.Task | None = None
         self._alone_task: asyncio.Task | None = None
+        self._prefetch_task: asyncio.Task | None = None
         self._closed = False
 
     # ------------------------------------------------------------ properties
@@ -89,6 +91,8 @@ class GuildPlayer:
         self._failures = 0
         self._wake.set()
         self._notify()
+        if self.is_playing:
+            self._start_prefetch()
         return len(accepted)
 
     def skip(self) -> bool:
@@ -161,7 +165,7 @@ class GuildPlayer:
             return
         self._closed = True
         self.queue.clear()
-        for task in (self._task, self._alone_task):
+        for task in (self._task, self._alone_task, self._prefetch_task):
             if task and not task.done() and task is not asyncio.current_task():
                 task.cancel()
         voice, self.voice = self.voice, None
@@ -246,46 +250,72 @@ class GuildPlayer:
                 self._notify()
                 return
 
+    async def _resolve(self, track: Track) -> StreamInfo:
+        """곡의 음원을 준비한다(유튜브에서 찾기 → 내려받기). 미리 받기와 재생이 겹쳐도 한 번만 받는다."""
+        lock = track.extra.setdefault("lock", asyncio.Lock())
+        async with lock:
+            if not track.video_id and not track.page_url:
+                # 스포티파이 곡: 유튜브 뮤직에서 같은 곡을 찾는다.
+                match = await asyncio.to_thread(
+                    self.bot.ytmusic.find_match, track.title, track.artist, track.duration
+                )
+                if match is None:
+                    match = await asyncio.to_thread(self.bot.youtube.search_first, track.search_query)
+                if match is None or not match.video_id:
+                    raise SourceError(f"유튜브에서 '{track.display}' 을(를) 찾지 못했습니다.")
+                track.video_id = match.video_id
+                track.thumbnail = track.thumbnail or match.thumbnail
+                track.duration = track.duration or match.duration
+
+            info: StreamInfo | None = None
+            cached = track.extra.get("stream")
+            if cached and time.monotonic() - cached[1] < STREAM_CACHE_SECONDS:
+                info = cached[0]
+                if info.local and not os.path.isfile(info.url):
+                    info = None  # 보관함에서 정리된 파일
+            if info is None:
+                avoid = tuple(track.extra.get("avoid_routes", ()))
+                info = await asyncio.to_thread(self.bot.youtube.fetch, track.playback_url, avoid)
+                track.extra["stream"] = (info, time.monotonic())
+
+            if info.title and not track.title:
+                track.title = info.title
+                track.artist = track.artist or info.uploader
+            track.duration = track.duration or info.duration
+            track.thumbnail = track.thumbnail or info.thumbnail
+            return info
+
     async def _prepare(self, track: Track) -> tuple[StreamInfo, PlaybackPlan, discord.AudioSource]:
         if self.voice is None or not self.voice.is_connected():
             raise SourceError("음성 채널에 연결되어 있지 않습니다.")
-
-        if not track.video_id and not track.page_url:
-            # 스포티파이 곡: 유튜브 뮤직에서 같은 곡을 찾는다.
-            match = await asyncio.to_thread(
-                self.bot.ytmusic.find_match, track.title, track.artist, track.duration
-            )
-            if match is None:
-                match = await asyncio.to_thread(self.bot.youtube.search_first, track.search_query)
-            if match is None or not match.video_id:
-                raise SourceError(f"유튜브에서 '{track.display}' 을(를) 찾지 못했습니다.")
-            track.video_id = match.video_id
-            track.thumbnail = track.thumbnail or match.thumbnail
-            track.duration = track.duration or match.duration
-
-        info: StreamInfo | None = None
-        cached = track.extra.get("stream")
-        if cached and time.monotonic() - cached[1] < STREAM_CACHE_SECONDS:
-            info = cached[0]
-        if info is None:
-            avoid = tuple(track.extra.get("avoid_routes", ()))
-            info = await asyncio.to_thread(self.bot.youtube.extract_stream, track.playback_url, avoid)
-            track.extra["stream"] = (info, time.monotonic())
-
-        if info.title and not track.title:
-            track.title = info.title
-            track.artist = track.artist or info.uploader
-        track.duration = track.duration or info.duration
-        track.thumbnail = track.thumbnail or info.thumbnail
-
+        info = await self._resolve(track)
         plan = plan_playback(
             info,
             channel_bitrate_bps=self.voice.channel.bitrate,  # type: ignore[union-attr]
             max_kbps=self.bot.config.max_bitrate_kbps,
         )
-        # 스트림 주소는 추출한 경로의 IP에 묶여 있으므로 같은 경로(프록시)로 받는다.
+        # 스트리밍하는 경우 주소가 추출한 경로의 IP에 묶여 있으므로 같은 경로(프록시)로 받는다.
         source = discord.FFmpegOpusAudio(info.url, **ffmpeg_kwargs(info, plan, info.proxy))
         return info, plan, source
+
+    def _start_prefetch(self) -> None:
+        """다음 곡을 미리 받아 두어 곡 사이의 기다림을 줄인다."""
+        if self._prefetch_task and not self._prefetch_task.done():
+            return
+        if not self.queue:
+            return
+        track = self.queue[0]
+        if track.extra.get("stream"):
+            return
+        self._prefetch_task = asyncio.create_task(self._prefetch(track))
+
+    async def _prefetch(self, track: Track) -> None:
+        try:
+            await self._resolve(track)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # 재생 차례가 오면 다시 시도하고 그때 알린다
+            log.debug("[%s] 미리 받기 실패: %s — %s", self.guild.name, track.display, exc)
 
     async def _play(self, track: Track) -> None:
         self.current = track
@@ -334,6 +364,7 @@ class GuildPlayer:
         )
         self.bot.dispatch("hq_track_start", self, track, plan)
         self._notify()
+        self._start_prefetch()
 
         await self._finished.wait()
         elapsed = time.monotonic() - started
@@ -345,10 +376,19 @@ class GuildPlayer:
         interrupted = self._skip_requested or self._stop_requested
         # 원래 몇 초짜리인 짧은 곡은 금방 끝나는 것이 정상이다.
         expected_longer = track.duration is None or track.duration > QUICK_FAIL_SECONDS * 2
-        if self._after_error or (not interrupted and elapsed < QUICK_FAIL_SECONDS and expected_longer):
+        failed_early = elapsed < QUICK_FAIL_SECONDS and expected_longer
+        if not interrupted and (self._after_error or failed_early):
             track.extra.pop("stream", None)  # 만료된 주소일 수 있으니 다음엔 새로 받는다
+            if info.local:
+                self.bot.youtube.cache.discard(info.video_id)  # 깨진 파일일 수 있다
             routes = self.bot.youtube.routes
-            if not self._after_error and len(routes) > 1 and not track.extra.get("retried"):
+            can_reroute = info.route in routes.names and len(routes) > 1
+            if info.local and not track.extra.get("retried"):
+                track.extra["retried"] = True
+                log.warning("[%s] 보관된 파일을 재생하지 못해 다시 받습니다: %s", self.guild.name, track.display)
+                self.queue.insert(0, track)
+                return
+            if not info.local and can_reroute and not track.extra.get("retried"):
                 # 추출은 됐는데 스트림이 막힌 경우: 이 경로를 쉬게 하고 다른 경로로 한 번 더 시도한다.
                 routes.mark_blocked(info.route, "스트림이 바로 끊김")
                 track.extra["retried"] = True

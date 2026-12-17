@@ -6,11 +6,14 @@ yt-dlp 호출은 블로킹이므로 봇에서는 ``asyncio.to_thread`` 로 감�
 from __future__ import annotations
 
 import logging
+import os
+import re
 from dataclasses import replace
 from typing import Any, Iterable
 
 import yt_dlp
 
+from ..cache import AudioCache
 from ..config import Config
 from ..models import StreamInfo, Track
 from . import RouteBlockedError, SourceError
@@ -85,6 +88,7 @@ class YouTube:
             list(config.route_order), config.ytdlp_proxy, config.warp_proxy, config.route_cooldown
         )
         self.cookies_expired = False
+        self.cache = AudioCache(config.cache_dir, config.cache_max_mb * 1024 * 1024)
 
     def _options(self, route: Route | None = None, **overrides: Any) -> dict[str, Any]:
         opts: dict[str, Any] = {
@@ -107,14 +111,46 @@ class YouTube:
         opts.update(overrides)
         return opts
 
-    def _extract(self, target: str, avoid: Iterable[str] = (), **overrides: Any) -> tuple[dict[str, Any], Route]:
+    def _should_stream(self, raw: dict[str, Any]) -> bool:
+        """내려받지 않고 바로 스트리밍해야 하는 경우(실시간 방송, 아주 긴 영상)."""
+        if raw.get("is_live") or raw.get("live_status") in ("is_live", "is_upcoming"):
+            return True
+        duration = raw.get("duration")
+        return bool(duration and duration > self._config.max_download_minutes * 60)
+
+    def _run(self, route: Route, target: str, download: bool, **overrides: Any) -> dict[str, Any] | None:
+        """yt-dlp 를 한 번 실행한다. download=True 면 같은 세션에서 파일까지 내려받는다.
+
+        추출과 내려받기를 한 세션에서 하면 yt-dlp 가 유튜브에 맞는 방식(범위 요청 등)으로
+        받아 주므로, 스트림 주소를 ffmpeg 로 직접 열 때 나던 403 을 피할 수 있다.
+        """
+        if not download:
+            with yt_dlp.YoutubeDL(self._options(route, **overrides)) as ydl:
+                return ydl.extract_info(target, download=False)
+
+        opts = self._options(
+            route,
+            skip_download=False,
+            outtmpl={"default": str(self.cache.directory / "%(id)s.%(format_id)s.%(ext)s")},
+            noprogress=True,
+            overwrites=True,
+            **overrides,
+        )
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            raw = ydl.extract_info(target, download=False, process=False)
+            if raw is None:
+                return None
+            return ydl.process_ie_result(raw, download=not self._should_stream(raw))
+
+    def _extract(
+        self, target: str, avoid: Iterable[str] = (), download: bool = False, **overrides: Any
+    ) -> tuple[dict[str, Any], Route]:
         """경로를 차례로 바꿔가며 yt-dlp 를 실행한다. 영상 자체의 문제면 바로 멈춘다."""
         first_route_error: Exception | None = None
         last_error: Exception | None = None
         for route in self.routes.ordered(avoid):
             try:
-                with yt_dlp.YoutubeDL(self._options(route, **overrides)) as ydl:
-                    info = ydl.extract_info(target, download=False)
+                info = self._run(route, target, download, **overrides)
             except yt_dlp.utils.DownloadError as exc:
                 kind = classify_error(str(exc))
                 if kind == "video":
@@ -146,7 +182,7 @@ class YouTube:
         raise RouteBlockedError(message) from error
 
     def _extract_with_fallback_clients(
-        self, url: str, avoid: Iterable[str] = ()
+        self, url: str, avoid: Iterable[str] = (), download: bool = False
     ) -> tuple[dict[str, Any], Route] | None:
         """마지막 수단: 차단이 덜한 다른 유튜브 클라이언트로 시도한다.
 
@@ -155,33 +191,48 @@ class YouTube:
         """
         for route in self.routes.ordered(avoid):
             for client in self._config.fallback_clients:
-                opts = self._options(
-                    route,
-                    format=FALLBACK_FORMAT,
-                    extractor_args={"youtube": {"player_client": [client]}},
-                    retries=1,
-                    extractor_retries=0,
-                )
                 try:
-                    with yt_dlp.YoutubeDL(opts) as ydl:
-                        info = ydl.extract_info(url, download=False)
+                    info = self._run(
+                        route,
+                        url,
+                        download,
+                        format=FALLBACK_FORMAT,
+                        extractor_args={"youtube": {"player_client": [client]}},
+                        retries=1,
+                        extractor_retries=0,
+                    )
                 except yt_dlp.utils.DownloadError as exc:
                     log.debug("우회 클라이언트 %s (%s) 실패: %s", client, route.label, str(exc)[:120])
                     continue
-                if info and (info.get("url") or info.get("requested_formats")):
+                if info and (info.get("url") or info.get("requested_formats") or info.get("requested_downloads")):
                     log.warning("모든 경로가 막혀 우회 클라이언트 '%s' (%s) 로 재생합니다(음질 낮음)", client, route.label)
                     return info, route
         return None
 
     # ---------------------------------------------------------------- stream
 
-    def extract_stream(self, url: str, avoid: Iterable[str] = ()) -> StreamInfo:
-        """재생 직전에 실제 오디오 스트림 주소와 코덱 정보를 얻는다(블로킹)."""
+    def fetch(self, url: str, avoid: Iterable[str] = ()) -> StreamInfo:
+        """재생할 음원을 준비한다(블로킹). 보관된 파일 → 내려받기 → (방송·긴 영상은) 스트리밍 순."""
+        cached = self.cache.lookup(video_id_from_url(url))
+        if cached is not None:
+            return cached
+        info = self.extract_stream(url, avoid, download=True)
+        if info.local:
+            self.cache.store(info)
+            self.cache.evict()
+        return info
+
+    def extract_stream(self, url: str, avoid: Iterable[str] = (), download: bool = False) -> StreamInfo:
+        """오디오 스트림 정보를 얻는다(블로킹). download=True 면 파일로 내려받아 그 경로를 돌려준다."""
         degraded = False
         try:
-            info, route = self._extract(url, avoid)
+            info, route = self._extract(url, avoid, download)
         except RouteBlockedError:
-            found = self._extract_with_fallback_clients(url, avoid) if self._config.fallback_clients else None
+            found = (
+                self._extract_with_fallback_clients(url, avoid, download)
+                if self._config.fallback_clients
+                else None
+            )
             if found is None:
                 raise
             info, route = found
@@ -225,7 +276,16 @@ def stream_info_from(info: dict[str, Any]) -> StreamInfo:
         audio = [f for f in requested if (f.get("acodec") or "none") != "none"]
         selected = audio[0] if audio else requested[0]
 
-    url = selected.get("url") or info.get("url")
+    # 내려받은 경우에는 주소 대신 파일 경로를 쓴다.
+    filepath = None
+    size = None
+    for item in info.get("requested_downloads") or []:
+        candidate = item.get("filepath")
+        if candidate and os.path.isfile(candidate):
+            filepath, size = candidate, os.path.getsize(candidate)
+            break
+
+    url = filepath or selected.get("url") or info.get("url")
     if not url:
         raise SourceError("재생할 수 있는 오디오 스트림을 찾지 못했습니다.")
 
@@ -254,7 +314,17 @@ def stream_info_from(info: dict[str, Any]) -> StreamInfo:
         duration=int(info["duration"]) if info.get("duration") else None,
         thumbnail=info.get("thumbnail"),
         video_id=info.get("id") if (info.get("extractor_key") or "").lower() == "youtube" else None,
+        local=filepath is not None,
+        size=size,
     )
+
+
+_WATCH_ID = re.compile(r"(?:[?&]v=|youtu\.be/)([A-Za-z0-9_-]{11})(?:[&?#/]|$)")
+
+
+def video_id_from_url(url: str | None) -> str | None:
+    match = _WATCH_ID.search(url or "")
+    return match.group(1) if match else None
 
 
 def track_from_flat_entry(entry: dict[str, Any] | None) -> Track | None:

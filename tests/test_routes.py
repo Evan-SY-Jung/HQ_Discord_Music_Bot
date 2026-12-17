@@ -91,7 +91,7 @@ class FakeYDL:
     def __exit__(self, *exc):
         return False
 
-    def extract_info(self, target, download=False):
+    def extract_info(self, target, download=False, process=True):
         FakeYDL.used.append(self.proxy)
         outcome = FakeYDL.outcomes[self.proxy]
         if isinstance(outcome, str):
@@ -167,7 +167,7 @@ class ClientAwareYDL(FakeYDL):
         self.client = ((opts.get("extractor_args") or {}).get("youtube") or {}).get("player_client", [None])[0]
         self.format = opts.get("format")
 
-    def extract_info(self, target, download=False):
+    def extract_info(self, target, download=False, process=True):
         ClientAwareYDL.attempts.append((self.proxy, self.client))
         if self.client == ClientAwareYDL.working_client:
             return {

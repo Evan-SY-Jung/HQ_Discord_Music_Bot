@@ -11,10 +11,12 @@ from __future__ import annotations
 import logging
 import shutil
 import sys
+import tempfile
 import time
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import metadata
+from pathlib import Path
 
 import discord
 
@@ -69,8 +71,8 @@ def exit_address(route: Route) -> str:
     return text + ")"
 
 
-def sample_stream(info: StreamInfo) -> str:
-    """ffmpeg 로 실제 스트림을 3초 분량 받아 본다. 봇이 재생할 때와 같은 옵션을 쓴다."""
+def sample_playback(info: StreamInfo) -> str:
+    """봇이 재생할 때와 같은 옵션으로 ffmpeg 를 돌려 3초 분량의 패킷을 받아 본다."""
     plan = plan_playback(info, channel_bitrate_bps=384_000, max_kbps=384)
     source = discord.FFmpegOpusAudio(info.url, **ffmpeg_kwargs(info, plan, info.proxy))
     packets = 0
@@ -127,39 +129,44 @@ def check_route(config: Config, route: Route, tracks: list[tuple[str, str]]) -> 
     print(f"\n[경로: {route.label}]" + (f" {mask_proxy(route.proxy)}" if route.proxy else ""))
     print(f"  출구 IP: {exit_address(route)}")
 
-    youtube = YouTube(config)
-    youtube.routes = RouteBook([Route(route.name, route.proxy)])  # 다른 경로로 넘어가지 않게 고정
     passed = 0
     degraded = 0
     first: StreamInfo | None = None
     fallback: StreamInfo | None = None
-    for name, url in tracks:
-        try:
-            info = youtube.extract_stream(url)
-        except SourceError as exc:
-            print(f"  ✘ {name}: {str(exc)[:90]}")
-            continue
-        if info.degraded:
-            degraded += 1
-            print(f"  △ {name}: 차단됨 → 우회 소스로만 재생 가능 ({(info.acodec or '?').upper()}, 포맷 {info.format_id}, 음질 낮음)")
-            fallback = fallback or info
-            continue
-        passed += 1
-        first = first or info
-        rate = f"{info.abr:.0f}kbps" if info.abr else "?"
-        print(f"  ✔ {name}: {(info.acodec or '?').upper()} {rate} (포맷 {info.format_id})")
-
     stream_ok = False
-    target = first or fallback
-    if target is not None:
-        try:
-            result = sample_stream(target)
-        except Exception as exc:
-            result = f"실패 ({type(exc).__name__}: {str(exc)[:80]})"
-        stream_ok = result.startswith("정상")
-        print(f"  스트림 수신{'(우회 소스)' if first is None else ''}: {result}")
-    if youtube.cookies_expired:
-        print("  ⚠ 쿠키가 만료되었습니다. 새로 내보내서 교체해 주세요.")
+    # 보관함에 있는 파일이 결과를 가리지 않도록 경로마다 빈 임시 폴더에 받는다.
+    with tempfile.TemporaryDirectory(prefix="hq-doctor-") as folder:
+        youtube = YouTube(replace(config, data_dir=Path(folder)))
+        youtube.routes = RouteBook([Route(route.name, route.proxy)])  # 다른 경로로 넘어가지 않게 고정
+        for name, url in tracks:
+            started = time.monotonic()
+            try:
+                info = youtube.fetch(url)
+            except SourceError as exc:
+                print(f"  ✘ {name}: {str(exc)[:90]}")
+                continue
+            took = time.monotonic() - started
+            how = f"{(info.size or 0) / 1e6:.1f}MB 내려받기 {took:.1f}초" if info.local else "스트리밍"
+            if info.degraded:
+                degraded += 1
+                print(f"  △ {name}: 차단됨 → 우회 소스로만 가능 ({(info.acodec or '?').upper()}, 포맷 {info.format_id}, 음질 낮음, {how})")
+                fallback = fallback or info
+                continue
+            passed += 1
+            first = first or info
+            rate = f"{info.abr:.0f}kbps" if info.abr else "?"
+            print(f"  ✔ {name}: {(info.acodec or '?').upper()} {rate} (포맷 {info.format_id}, {how})")
+
+        target = first or fallback
+        if target is not None:
+            try:
+                result = sample_playback(target)
+            except Exception as exc:
+                result = f"실패 ({type(exc).__name__}: {str(exc)[:80]})"
+            stream_ok = result.startswith("정상")
+            print(f"  재생 시험{'(우회 소스)' if first is None else ''}: {result}")
+        if youtube.cookies_expired:
+            print("  ⚠ 쿠키가 만료되었습니다. 새로 내보내서 교체해 주세요.")
     return RouteResult(passed, degraded, stream_ok, len(tracks))
 
 

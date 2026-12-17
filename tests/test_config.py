@@ -60,7 +60,7 @@ def test_missing_cookie_file_is_reported(monkeypatch):
 def test_route_settings(monkeypatch):
     monkeypatch.setenv("DISCORD_TOKEN", "t")
     config = Config.from_env()
-    assert config.route_order == ("proxy", "warp", "direct")
+    assert config.route_order == ("proxy", "direct", "warp")
     assert config.warp_proxy is None
     assert config.fallback_clients == ("web_music", "web_embedded", "mweb")
 

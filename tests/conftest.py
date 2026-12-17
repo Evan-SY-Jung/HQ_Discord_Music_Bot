@@ -25,5 +25,7 @@ def config(tmp_path: Path) -> Config:
         route_order=("proxy", "warp", "direct"),
         route_cooldown=1800,
         fallback_clients=(),
+        cache_max_mb=1024,
+        max_download_minutes=30,
         ytmusic_language="ko",
     )

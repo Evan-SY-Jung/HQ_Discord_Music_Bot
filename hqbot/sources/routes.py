@@ -12,7 +12,12 @@ from dataclasses import dataclass
 from typing import Callable, Iterable
 from urllib.parse import urlsplit, urlunsplit
 
-ROUTE_LABELS = {"proxy": "사용자 프록시", "warp": "Cloudflare WARP", "direct": "직접 연결"}
+ROUTE_LABELS = {
+    "proxy": "사용자 프록시",
+    "warp": "Cloudflare WARP",
+    "direct": "직접 연결",
+    "cache": "보관된 파일",
+}
 
 # 경로(IP) 때문에 생기는 오류. 이 경우 그 경로를 한동안 쉬게 한다.
 _ROUTE_MARKERS = (

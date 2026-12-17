@@ -75,6 +75,10 @@ class FakeYouTube:
         self.fail: set[str] = set()
         self.routes = routes or RouteBook([Route("direct", None)])
         self.calls: list[tuple[str, tuple]] = []
+        self.cache = SimpleNamespace(discard=lambda video_id: None)
+
+    def fetch(self, url, avoid=()):
+        return self.extract_stream(url, avoid)
 
     def extract_stream(self, url, avoid=()):
         self.calls.append((url, tuple(avoid)))
@@ -374,4 +378,33 @@ async def test_ffmpeg_receives_the_same_proxy_as_extraction(env, monkeypatch):
     player.add([Track(title="곡2", video_id="id000000002", duration=1)])
     await settle(player, 2)
     assert "-http_proxy" not in captured[1]
+    await player.close()
+
+
+async def test_next_song_is_prepared_while_the_current_one_plays(env):
+    voice = FakeVoice(hold=True)
+    player = make_player(env, voice)
+    player.add([song(1), song(2), song(3)])
+    player.start()
+    await settle(player, 1)
+    fetched = [call[0] for call in env.bot.youtube.calls]
+    assert fetched == [f"https://www.youtube.com/watch?v=id{n:09d}" for n in (1, 2)]  # 3번은 아직
+
+    voice._finish()
+    await settle(player, 2)
+    # 미리 받아 둔 2번은 다시 받지 않고, 이제 3번을 미리 받는다.
+    fetched = [call[0] for call in env.bot.youtube.calls]
+    assert fetched == [f"https://www.youtube.com/watch?v=id{n:09d}" for n in (1, 2, 3)]
+    await player.close()
+
+
+async def test_a_song_added_during_playback_is_prepared_right_away(env):
+    voice = FakeVoice(hold=True)
+    player = make_player(env, voice)
+    player.add([song(1)])
+    player.start()
+    await settle(player, 1)
+    player.add([song(2)])
+    await asyncio.sleep(0.1)
+    assert len(env.bot.youtube.calls) == 2
     await player.close()

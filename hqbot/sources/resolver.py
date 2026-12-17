@@ -97,9 +97,9 @@ class Resolver:
             return await self._search(item.value)
 
         if item.kind == "yt_video":
-            # 제목을 알기 위해 지금 스트림 정보를 읽고, 곧바로 재생될 때 다시 읽지 않도록 넣어 둔다.
+            # 제목을 알기 위해 지금 음원을 준비하고, 재생할 때 다시 받지 않도록 넣어 둔다.
             url = f"https://www.youtube.com/watch?v={item.value}"
-            info = await asyncio.to_thread(self._youtube.extract_stream, url)
+            info = await asyncio.to_thread(self._youtube.fetch, url)
             track = Track(
                 title=info.title or "제목 없음",
                 artist=info.uploader,

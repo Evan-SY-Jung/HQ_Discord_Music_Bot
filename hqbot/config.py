@@ -56,7 +56,13 @@ class Config:
     route_order: tuple[str, ...]
     route_cooldown: int
     fallback_clients: tuple[str, ...]
+    cache_max_mb: int
+    max_download_minutes: int
     ytmusic_language: str
+
+    @property
+    def cache_dir(self) -> Path:
+        return self.data_dir / "cache"
 
     @classmethod
     def from_env(cls, *, require_token: bool = True) -> "Config":
@@ -85,7 +91,7 @@ class Config:
 
         order = tuple(
             name.strip().lower()
-            for name in (_str("YOUTUBE_ROUTE_ORDER") or "proxy,warp,direct").split(",")
+            for name in (_str("YOUTUBE_ROUTE_ORDER") or "proxy,direct,warp").split(",")
             if name.strip()
         )
         raw_clients = (_str("YTDLP_FALLBACK_CLIENTS") or "web_music,web_embedded,mweb").lower()
@@ -120,5 +126,7 @@ class Config:
             route_order=order,
             route_cooldown=max(60, _int("ROUTE_COOLDOWN_SECONDS", 1800)),
             fallback_clients=fallback_clients,
+            cache_max_mb=max(0, _int("CACHE_MAX_MB", 1024)),
+            max_download_minutes=max(1, _int("MAX_DOWNLOAD_MINUTES", 30)),
             ytmusic_language=_str("YTMUSIC_LANGUAGE") or "ko",
         )

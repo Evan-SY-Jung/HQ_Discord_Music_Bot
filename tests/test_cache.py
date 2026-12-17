@@ -1,0 +1,184 @@
+"""내려받아 재생하는 흐름과 음원 보관함."""
+
+import os
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+import yt_dlp
+
+import hqbot.cache as cache_module
+import hqbot.sources.youtube as youtube_module
+from hqbot.cache import AudioCache
+from hqbot.models import StreamInfo
+from hqbot.sources import SourceError
+from hqbot.sources.youtube import YouTube, video_id_from_url
+
+URL = "https://www.youtube.com/watch?v=abc123def45"
+
+
+class DownloadingYDL:
+    """추출 후 같은 세션에서 파일을 내려받는 yt-dlp 를 흉내 낸다."""
+
+    sessions: list = []
+    raw: dict = {}
+    download_error: str | None = None
+
+    def __init__(self, opts):
+        self.opts = opts
+        self.calls: list[str] = []
+        DownloadingYDL.sessions.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def extract_info(self, target, download=False, process=True):
+        self.calls.append(f"extract(process={process})")
+        return dict(DownloadingYDL.raw)
+
+    def process_ie_result(self, raw, download=True):
+        self.calls.append(f"process(download={download})")
+        info = dict(raw, url="https://rr1.googlevideo.example/audio", acodec="opus", abr=141.0, asr=48000, format_id="251")
+        if download:
+            if DownloadingYDL.download_error:
+                raise yt_dlp.utils.DownloadError(DownloadingYDL.download_error)
+            path = self.opts["outtmpl"]["default"] % {"id": raw["id"], "format_id": "251", "ext": "webm"}
+            Path(path).write_bytes(b"x" * 4096)
+            info["requested_downloads"] = [{"filepath": path}]
+        return info
+
+
+@pytest.fixture
+def youtube(config, monkeypatch):
+    monkeypatch.setattr(youtube_module.yt_dlp, "YoutubeDL", DownloadingYDL)
+    DownloadingYDL.sessions = []
+    DownloadingYDL.download_error = None
+    DownloadingYDL.raw = {"id": "abc123def45", "extractor_key": "Youtube", "title": "Song", "duration": 200}
+    return YouTube(config)
+
+
+def test_video_id_from_url():
+    assert video_id_from_url(URL) == "abc123def45"
+    assert video_id_from_url("https://youtu.be/abc123def45?si=x") == "abc123def45"
+    assert video_id_from_url("https://music.youtube.com/watch?list=RD1&v=abc123def45") == "abc123def45"
+    assert video_id_from_url("https://www.youtube.com/playlist?list=PLabc") is None
+    assert video_id_from_url(None) is None
+
+
+def test_song_is_downloaded_in_the_same_session_and_played_from_the_file(youtube, config):
+    info = youtube.fetch(URL)
+    assert info.local and info.route == "direct" and info.size == 4096
+    assert Path(info.url).parent == config.cache_dir and Path(info.url).name == "abc123def45.251.webm"
+    assert (info.acodec, info.abr, info.video_id) == ("opus", 141.0, "abc123def45")
+    # 주소를 따로 뽑아 ffmpeg 에 넘기지 않고, 한 세션에서 추출과 내려받기를 한다.
+    assert DownloadingYDL.sessions[0].calls == ["extract(process=False)", "process(download=True)"]
+    assert DownloadingYDL.sessions[0].opts["skip_download"] is False
+
+
+def test_replay_uses_the_stored_file_without_contacting_youtube(youtube):
+    first = youtube.fetch(URL)
+    DownloadingYDL.sessions = []
+    again = youtube.fetch(URL)
+    assert DownloadingYDL.sessions == []
+    assert again.route == "cache" and again.url == first.url
+    assert (again.acodec, again.abr, again.title, again.duration) == ("opus", 141.0, "Song", 200)
+
+
+def test_live_and_very_long_videos_are_streamed_instead(youtube, config):
+    DownloadingYDL.raw["is_live"] = True
+    info = youtube.fetch(URL)
+    assert not info.local and info.url.startswith("https://")
+    assert DownloadingYDL.sessions[-1].calls[-1] == "process(download=False)"
+
+    DownloadingYDL.raw = {"id": "abc123def45", "extractor_key": "Youtube", "title": "Mix",
+                          "duration": config.max_download_minutes * 60 + 1}
+    assert not youtube.fetch(URL).local
+    assert list(config.cache_dir.glob("*.webm")) == []
+
+
+def test_download_refused_by_youtube_is_reported_as_a_block(youtube):
+    DownloadingYDL.download_error = "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+    with pytest.raises(SourceError, match="음원을 가져오지 못했습니다|차단"):
+        youtube.fetch(URL)
+    assert youtube.routes.is_cooling("direct")
+
+
+def make_info(directory: Path, video_id: str, size: int, **extra) -> StreamInfo:
+    path = directory / f"{video_id}.251.webm"
+    path.write_bytes(b"x" * size)
+    return StreamInfo(url=str(path), acodec="opus", abr=141.0, asr=48000, extractor="Youtube",
+                      video_id=video_id, local=True, size=size, title=video_id, **extra)
+
+
+def age(directory: Path, video_id: str, seconds: float) -> None:
+    stamp = time.time() - seconds
+    for path in directory.glob(f"{video_id}.*"):
+        os.utime(path, (stamp, stamp))
+
+
+def test_cache_evicts_least_recently_used_but_never_files_in_use(tmp_path):
+    cache = AudioCache(tmp_path, max_bytes=2500)
+    for video_id in ("old", "mid", "new"):
+        cache.store(make_info(tmp_path, video_id, 1000))
+    age(tmp_path, "old", 3 * 3600)
+    age(tmp_path, "mid", 2 * 3600)
+
+    assert cache.evict() == 1
+    assert cache.lookup("old") is None
+    assert cache.lookup("mid") is not None and cache.lookup("new") is not None
+    assert not (tmp_path / "old.json").exists()
+
+    # 방금 쓴 파일은 한도를 넘어도 지우지 않는다(재생 중일 수 있음).
+    tight = AudioCache(tmp_path, max_bytes=0)
+    assert tight.evict() == 0
+    assert cache.lookup("new") is not None
+
+
+def test_lookup_marks_a_file_as_recently_used(tmp_path):
+    cache = AudioCache(tmp_path, max_bytes=1500)
+    cache.store(make_info(tmp_path, "a", 1000))
+    cache.store(make_info(tmp_path, "b", 1000))
+    age(tmp_path, "a", 3 * 3600)
+    age(tmp_path, "b", 2 * 3600)
+    assert cache.lookup("a") is not None     # a 를 다시 들었다
+    age(tmp_path, "b", 2 * 3600)
+    cache.evict()
+    assert cache.lookup("b") is None and (tmp_path / "a.251.webm").exists()
+
+
+def test_low_quality_fallback_files_are_only_reused_briefly(tmp_path, monkeypatch):
+    cache = AudioCache(tmp_path, max_bytes=10_000)
+    cache.store(make_info(tmp_path, "low", 1000, degraded=True))
+    assert cache.lookup("low").degraded is True
+    monkeypatch.setattr(cache_module, "DEGRADED_TTL_SECONDS", -1)
+    assert cache.lookup("low") is None       # 차단이 풀리면 원본으로 다시 받도록
+    assert not (tmp_path / "low.251.webm").exists()
+
+
+def test_missing_or_broken_entries_are_forgotten(tmp_path):
+    cache = AudioCache(tmp_path, max_bytes=10_000)
+    info = make_info(tmp_path, "gone", 1000)
+    cache.store(info)
+    Path(info.url).unlink()
+    assert cache.lookup("gone") is None and not (tmp_path / "gone.json").exists()
+
+    (tmp_path / "bad.json").write_text("{not json")
+    assert cache.lookup("bad") is None
+    assert cache.lookup(None) is None
+
+    kept = make_info(tmp_path, "kept", 1000)
+    cache.store(kept)
+    cache.discard("kept")
+    assert cache.lookup("kept") is None and not Path(kept.url).exists()
+
+
+def test_files_outside_the_cache_folder_are_never_indexed(tmp_path):
+    cache = AudioCache(tmp_path / "cache", max_bytes=10_000)
+    outside = make_info(tmp_path, "x", 10)
+    cache.store(outside)
+    cache.store(replace(outside, local=False))
+    assert cache.lookup("x") is None

@@ -20,6 +20,15 @@
 - 그대로 전달하는 동안에는 봇 쪽 볼륨 조절이 없습니다. 음량은 디스코드에서 봇을 우클릭해 각자 조절합니다.
 - 검색은 유튜브 뮤직의 "노래" 결과를 우선합니다. 뮤직비디오가 아닌 음원이 재생되어 인트로나 효과음이 없습니다.
 
+## 재생 방식
+
+곡은 yt-dlp로 **파일을 먼저 내려받은 뒤** 재생합니다. 스트림 주소를 ffmpeg로 직접 열면 유튜브가 403으로 거부하는 일이 잦아서, 유튜브에 맞는 방식으로 받아 주는 yt-dlp에 내려받기까지 맡깁니다.
+
+- 한 곡은 보통 3~5MB이고 받는 데 1~몇 초 걸립니다. 재생 중에 다음 곡을 미리 받아 두므로 곡 사이의 기다림은 거의 없습니다.
+- 받은 파일은 `data/cache`에 보관하고, 같은 곡을 다시 틀면 유튜브에 요청하지 않고 이 파일을 씁니다. 요청이 줄어 차단과 계정 제한 위험도 낮아집니다.
+- 보관함은 `CACHE_MAX_MB`(기본 1GB)를 넘으면 오래 안 들은 곡부터 지웁니다.
+- 실시간 방송과 `MAX_DOWNLOAD_MINUTES`(기본 30분)보다 긴 영상은 내려받지 않고 바로 스트리밍합니다.
+
 ## 명령어
 
 | 명령어 | 설명 |
@@ -96,7 +105,9 @@ Docker 없이 실행할 때는 `.env`의 `COMPOSE_PROFILES`, `WARP_PROXY` 두 �
 | `YTDLP_FORMAT` | `bestaudio[acodec=opus]/bestaudio/best` | yt-dlp 포맷 선택 |
 | `WARP_PROXY` | `http://warp:1080` | Cloudflare WARP 경로의 프록시 주소. `COMPOSE_PROFILES=warp`와 함께 사용 |
 | `YTDLP_PROXY` | 없음 | 직접 준비한 HTTP 프록시 (가정용 회선 등) |
-| `YOUTUBE_ROUTE_ORDER` | `proxy,warp,direct` | 경로 시도 순서 |
+| `YOUTUBE_ROUTE_ORDER` | `proxy,direct,warp` | 경로 시도 순서 |
+| `CACHE_MAX_MB` | `1024` | 음원 보관함 최대 용량 |
+| `MAX_DOWNLOAD_MINUTES` | `30` | 이보다 긴 영상은 내려받지 않고 스트리밍 |
 | `ROUTE_COOLDOWN_SECONDS` | `1800` | 막힌 경로를 쉬게 하는 시간 |
 | `YTDLP_FALLBACK_CLIENTS` | `web_music,web_embedded,mweb` | 모든 경로가 막혔을 때의 마지막 수단(저음질). `off`로 끔 |
 | `YTDLP_COOKIES_FILE` | 없음 | 유튜브 쿠키 파일 경로 |
@@ -117,14 +128,15 @@ Docker 없이 실행할 때는 `.env`의 `COMPOSE_PROFILES`, `WARP_PROXY` 두 �
 
 | 순서 | 경로 | 준비 | 음질 |
 |---|---|---|---|
+| 0 | 보관된 파일 | 한 번 들은 곡 | 원본 |
 | 1 | 사용자 프록시 (`YTDLP_PROXY`) | 직접 준비 (선택) | 원본 |
-| 2 | Cloudflare WARP (`WARP_PROXY`) | 기본으로 켜져 있음, 무료 | 원본 |
-| 3 | 직접 연결 | 없음 | 원본 |
+| 2 | 직접 연결 | 없음 (대부분 쿠키 필요) | 원본 |
+| 3 | Cloudflare WARP (`WARP_PROXY`) | 기본으로 켜져 있음, 무료 | 원본 |
 | 마지막 | 우회 소스 (다른 유튜브 클라이언트) | 없음 | 낮음 (보통 AAC 96kbps 안팎) |
 
 - 유튜브가 막은 경로는 30분 쉬게 하고 다음 경로로 넘어갑니다. 쉬는 시간이 지나면 다시 시도합니다.
-- 추출은 됐는데 스트림이 바로 끊기면 그 곡을 다른 경로로 한 번 더 시도합니다.
-- 스트림 주소는 추출한 IP에 묶여 있어서, ffmpeg도 추출과 같은 경로로 받습니다.
+- 내려받기가 거부(403)되어도 같은 방식으로 다음 경로를 시도합니다.
+- 쿠키를 쓰는 계정이 여러 IP를 오가지 않도록 직접 연결을 WARP보다 먼저 씁니다.
 - 모든 경로가 막히면 우회 소스로 재생하고, 패널과 `/음질`에 음질이 낮다는 경고를 표시합니다.
 - 곡마다 어느 경로를 썼는지 로그와 `/음질`에 나옵니다.
 
@@ -134,7 +146,7 @@ Docker 없이 실행할 때는 `.env`의 `COMPOSE_PROFILES`, `WARP_PROXY` 두 �
 docker compose run --rm bot python -m hqbot.doctor
 ```
 
-실제 음악 3곡을 경로별로 추출하고, 봇과 같은 방식으로 스트림을 3초 받아 봅니다. 결과는 이렇게 읽습니다.
+실제 음악 3곡을 경로별로 끝까지 내려받고, 봇과 같은 방식으로 3초 재생해 봅니다. 결과는 이렇게 읽습니다.
 
 | 결과 | 의미 |
 |---|---|
@@ -224,6 +236,7 @@ python -m pytest
 ```
 hqbot/
   quality.py      음질 결정(그대로 전달 / 인코딩)과 ffmpeg 옵션
+  cache.py        내려받은 음원 보관함
   player.py       서버별 대기열, 반복, 자동 재생, 재생 루프
   sources/        유튜브(yt-dlp), 접속 경로 전환, 유튜브 뮤직 검색·라디오, 스포티파이 링크, 링크 분류
   doctor.py       유튜브 접속 점검 도구

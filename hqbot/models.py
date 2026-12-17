@@ -84,6 +84,8 @@ class StreamInfo:
     route: str = "direct"  # 이 스트림을 얻은 경로
     proxy: str | None = None  # 스트림을 받을 때도 같은 경로를 써야 한다
     degraded: bool = False  # 차단을 피하려고 음질이 낮은 우회 소스를 쓴 경우
+    local: bool = False  # url 이 내려받은 파일 경로인 경우
+    size: int | None = None  # 내려받은 파일 크기(바이트)
 
 
 def format_duration(seconds: int | float | None) -> str:
