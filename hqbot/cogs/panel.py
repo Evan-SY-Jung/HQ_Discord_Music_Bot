@@ -111,7 +111,6 @@ class PanelLayout(discord.ui.LayoutView):
         return button
 
     def _idle(self, player: GuildPlayer | None, autoplay: bool) -> list[discord.ui.Item]:
-        autoplay = player.autoplay if player else autoplay
         return [
             discord.ui.TextDisplay("### 🎵 음악 채널"),
             discord.ui.TextDisplay("노래 제목이나 링크를 이 채널에 입력하면 바로 재생돼요."),
@@ -121,7 +120,6 @@ class PanelLayout(discord.ui.LayoutView):
                 self._playlist_load_button(),
                 self._playlist_save_button(),
                 self._button("recent", "최근", "🕘"),
-                self._autoplay_button(autoplay),
             ),
         ]
 

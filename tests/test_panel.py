@@ -122,7 +122,7 @@ def test_album_art_is_requested_in_a_large_size():
 async def test_idle_panel_offers_search_playlists_and_recent(stage):
     layout = stage.panel.render(stage.guild.id)
     assert "이 채널에 입력하면 바로 재생" in texts(layout)
-    assert set(buttons(layout)) == {"음악 검색하기", "플리 불러오기", "플리 저장", "최근", "자동 재생: 끔"}
+    assert set(buttons(layout)) == {"음악 검색하기", "플리 불러오기", "플리 저장", "최근"}
     assert layout.is_persistent()
 
 
@@ -242,16 +242,6 @@ async def test_buttons_explain_when_there_is_nothing_to_do(stage):
     await stage.panel.on_panel_button("prev", click)
     assert "이전에 재생한 곡이 없습니다" in error_text(click)
     await stage.bot.players.destroy(stage.guild.id)
-
-
-async def test_autoplay_can_be_set_before_anything_plays(stage):
-    click = interaction_for(stage)
-    await stage.panel.on_panel_button("autoplay", click)
-    assert stage.bot.store.get_autoplay(stage.guild.id) is True
-    assert "자동 재생: 켬" in buttons(last_layout(click))
-
-
-# ---------------------------------------------------------------- 검색
 
 
 async def test_search_shows_results_and_the_chosen_song_is_queued(stage):
