@@ -18,6 +18,7 @@ from ..cache import AudioCache
 from ..config import Config
 from ..models import StreamInfo, Track
 from . import RouteBlockedError, SourceError
+from .cookies import CookieStore
 from .routes import Route, RouteBook, build_routes, classify_error
 
 log = logging.getLogger(__name__)
@@ -94,6 +95,8 @@ class YouTube:
             list(config.route_order), config.ytdlp_proxy, config.warp_proxy, config.route_cooldown
         )
         self.cookies_expired = False
+        # 여러 yt-dlp 실행이 쿠키 하나를 같이 쓰게 한다(동시에 저장하다 서로 덮어쓰지 않도록).
+        self.cookies = CookieStore(config.ytdlp_cookies_file) if config.ytdlp_cookies_file else None
         self.cache = AudioCache(config.cache_dir, config.cache_max_mb * 1024 * 1024)
         self._premium_misses = 0
         self._premium_paused_until = 0.0
@@ -166,6 +169,20 @@ class YouTube:
         opts.update(overrides)
         return opts
 
+    def _open(self, opts: dict[str, Any]) -> Any:
+        """yt-dlp 실행을 만들고, 쿠키가 있으면 공용 쿠키 저장소를 쓰게 한다."""
+        ydl = yt_dlp.YoutubeDL(opts)
+        if self.cookies is not None and opts.get("cookiefile"):
+            self.cookies.attach(ydl)
+        return ydl
+
+    def _refresh_cookies(self) -> None:
+        """쿠키 파일이 새것으로 바뀌었으면 다시 읽고, 만료 표시와 프리미엄 쉬기를 풀어 준다."""
+        if self.cookies is not None and self.cookies.refresh():
+            self.cookies_expired = False
+            self._premium_misses = 0
+            self._premium_paused_until = 0.0
+
     def _should_stream(self, raw: dict[str, Any]) -> bool:
         """내려받지 않고 바로 스트리밍해야 하는 경우(실시간 방송, 아주 긴 영상)."""
         if raw.get("is_live") or raw.get("live_status") in ("is_live", "is_upcoming"):
@@ -179,8 +196,9 @@ class YouTube:
         추출과 내려받기를 한 세션에서 하면 yt-dlp 가 유튜브에 맞는 방식(범위 요청 등)으로
         받아 주므로, 스트림 주소를 ffmpeg 로 직접 열 때 나던 403 을 피할 수 있다.
         """
+        self._refresh_cookies()
         if not download:
-            with yt_dlp.YoutubeDL(self._options(route, **overrides)) as ydl:
+            with self._open(self._options(route, **overrides)) as ydl:
                 return ydl.extract_info(target, download=False)
 
         opts = self._options(
@@ -191,7 +209,7 @@ class YouTube:
             overwrites=True,
             **overrides,
         )
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        with self._open(opts) as ydl:
             raw = ydl.extract_info(target, download=False, process=False)
             if raw is None:
                 return None
