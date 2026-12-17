@@ -231,11 +231,17 @@ def test_free_account_falls_back_to_the_normal_stream_and_stops_wasting_requests
     info = premium_youtube.fetch(URL)
     assert info.format_id == "251" and not info.degraded and info.premium_tried
 
+    def premium_requests() -> int:
+        return sum(call == "premium-request" for session in DownloadingYDL.sessions for call in session.calls)
+
+    assert premium_requests() == 1
     for n in range(youtube_module.PREMIUM_MISSES_BEFORE_PAUSE):
-        premium_youtube.extract_stream(f"https://www.youtube.com/watch?v=abc123def4{n}")
-    DownloadingYDL.sessions = []
-    premium_youtube.extract_stream(URL)
-    assert [c for session in DownloadingYDL.sessions for c in session.calls if c == "premium-request"] == []
+        premium_youtube.fetch(f"https://www.youtube.com/watch?v=other{n:06d}")
+    # 연달아 실패하면 한동안 프리미엄 요청을 하지 않는다.
+    before = premium_requests()
+    assert before == youtube_module.PREMIUM_MISSES_BEFORE_PAUSE
+    premium_youtube.fetch("https://www.youtube.com/watch?v=another0001")
+    assert premium_requests() == before
 
 
 def test_songs_stored_before_premium_was_enabled_are_fetched_again(youtube, config, tmp_path, monkeypatch):
