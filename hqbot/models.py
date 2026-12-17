@@ -81,6 +81,9 @@ class StreamInfo:
     duration: int | None = None
     thumbnail: str | None = None
     video_id: str | None = None
+    route: str = "direct"  # 이 스트림을 얻은 경로
+    proxy: str | None = None  # 스트림을 받을 때도 같은 경로를 써야 한다
+    degraded: bool = False  # 차단을 피하려고 음질이 낮은 우회 소스를 쓴 경우
 
 
 def format_duration(seconds: int | float | None) -> str:

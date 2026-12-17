@@ -4,6 +4,10 @@ services:
     container_name: hq-music-bot
     restart: unless-stopped
     env_file: .env
+    depends_on:
+      warp:
+        condition: service_started
+        required: false   # WARP 를 켜지 않았으면 건너뛴다
     volumes:
       # 노래 채널 설정(SQLite)과 쿠키 파일이 저장되는 폴더
       - ./data:/app/data
@@ -12,3 +16,33 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+  # 유튜브가 서버 IP를 막을 때 쓰는 우회 경로(Cloudflare WARP, 무료).
+  # .env 의 COMPOSE_PROFILES=warp 와 WARP_PROXY=http://warp:1080 으로 켠다.
+  # 포트를 바깥에 열지 않으므로 이 프록시는 봇 컨테이너에서만 쓸 수 있다.
+  warp:
+    image: caomingjun/warp
+    container_name: hq-warp
+    profiles: ["warp"]
+    restart: unless-stopped
+    device_cgroup_rules:
+      - "c 10:200 rwm"
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - WARP_SLEEP=2
+    cap_add:
+      - MKNOD
+      - AUDIT_WRITE
+      - NET_ADMIN
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=0
+      - net.ipv4.conf.all.src_valid_mark=1
+    volumes:
+      # WARP 등록 정보. 이 폴더를 지우고 다시 시작하면 새 IP로 다시 등록된다.
+      - ./data/warp:/var/lib/cloudflare-warp
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"

@@ -1,6 +1,7 @@
 """플레이어의 대기열 동작을 가짜 음성 연결로 검증한다."""
 
 import asyncio
+import shlex
 import threading
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ import hqbot.player as player_module
 from hqbot.models import LoopMode, StreamInfo, Track
 from hqbot.player import GuildPlayer, PlayerManager
 from hqbot.sources import SourceError
+from hqbot.sources.routes import Route, RouteBook
 from hqbot.store import Store
 
 
@@ -69,13 +71,20 @@ class FakeVoice:
 
 
 class FakeYouTube:
-    def __init__(self):
+    def __init__(self, routes=None):
         self.fail: set[str] = set()
+        self.routes = routes or RouteBook([Route("direct", None)])
+        self.calls: list[tuple[str, tuple]] = []
 
-    def extract_stream(self, url):
+    def extract_stream(self, url, avoid=()):
+        self.calls.append((url, tuple(avoid)))
         if url in self.fail:
             raise SourceError("가져올 수 없음")
-        return StreamInfo(url="stream:" + url, acodec="opus", abr=141.0, asr=48000, extractor="Youtube")
+        route = self.routes.ordered(avoid)[0]
+        return StreamInfo(
+            url="stream:" + url, acodec="opus", abr=141.0, asr=48000, extractor="Youtube",
+            route=route.name, proxy=route.proxy,
+        )
 
     def search_first(self, query):
         return None
@@ -314,3 +323,55 @@ async def test_leaves_when_alone_and_stays_if_someone_returns(env, config):
     player.on_listeners_changed()
     await asyncio.sleep(0.5)
     assert env.bot.players.get(env.guild.id) is None
+
+
+async def test_stream_that_dies_immediately_is_retried_on_another_route(env, monkeypatch):
+    monkeypatch.setattr(player_module, "QUICK_FAIL_SECONDS", 5.0)  # 가짜 재생은 즉시 끝나므로 '바로 끊김'으로 본다
+    routes = RouteBook([Route("warp", "http://warp:1080"), Route("direct", None)])
+    env.bot.youtube = FakeYouTube(routes)
+    player = make_player(env)
+    track = Track(title="곡", video_id="id000000001", duration=200)
+    player.add([track])
+    player.start()
+    await settle(player, 2, timeout=5)
+
+    calls = env.bot.youtube.calls
+    assert calls[0][1] == () and calls[1][1] == ("warp",)   # 두 번째는 막힌 경로를 피해서
+    assert routes.is_cooling("warp")
+    assert [s for s in player.voice.played] == [url(1), url(1)]
+    # 두 번째도 바로 끊기면 더 반복하지 않고 한 번만 알린다.
+    await asyncio.sleep(1.3)
+    errors = [e for e in env.events if e[0] == "hq_track_error"]
+    assert len(player.voice.played) == 2 and len(errors) == 1
+    assert "retried" not in track.extra and "avoid_routes" not in track.extra
+    await player.close()
+
+
+async def test_ffmpeg_receives_the_same_proxy_as_extraction(env, monkeypatch):
+    class HttpYouTube(FakeYouTube):
+        def extract_stream(self, url, avoid=()):
+            route = self.routes.ordered(avoid)[0]
+            return StreamInfo(
+                url="https://rr1.googlevideo.example/audio", acodec="opus", abr=141.0, asr=48000,
+                extractor="Youtube", route=route.name, proxy=route.proxy,
+            )
+
+    captured = []
+
+    def spy(source_url, **kwargs):
+        captured.append(shlex.split(kwargs["before_options"]))
+        return FakeSource(source_url, **kwargs)
+
+    monkeypatch.setattr(player_module.discord, "FFmpegOpusAudio", spy)
+    env.bot.youtube = HttpYouTube(RouteBook([Route("warp", "http://warp:1080"), Route("direct", None)]))
+    player = make_player(env)
+    player.add([Track(title="곡", video_id="id000000001", duration=1)])
+    player.start()
+    await settle(player, 1)
+    assert captured[0][captured[0].index("-http_proxy") + 1] == "http://warp:1080"
+
+    env.bot.youtube.routes.mark_blocked("warp")      # WARP 가 막히면 직접 연결로, 프록시 옵션 없이
+    player.add([Track(title="곡2", video_id="id000000002", duration=1)])
+    await settle(player, 2)
+    assert "-http_proxy" not in captured[1]
+    await player.close()

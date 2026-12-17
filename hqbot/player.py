@@ -268,7 +268,8 @@ class GuildPlayer:
         if cached and time.monotonic() - cached[1] < STREAM_CACHE_SECONDS:
             info = cached[0]
         if info is None:
-            info = await asyncio.to_thread(self.bot.youtube.extract_stream, track.playback_url)
+            avoid = tuple(track.extra.get("avoid_routes", ()))
+            info = await asyncio.to_thread(self.bot.youtube.extract_stream, track.playback_url, avoid)
             track.extra["stream"] = (info, time.monotonic())
 
         if info.title and not track.title:
@@ -282,9 +283,8 @@ class GuildPlayer:
             channel_bitrate_bps=self.voice.channel.bitrate,  # type: ignore[union-attr]
             max_kbps=self.bot.config.max_bitrate_kbps,
         )
-        source = discord.FFmpegOpusAudio(
-            info.url, **ffmpeg_kwargs(info, plan, self.bot.config.ytdlp_proxy)
-        )
+        # 스트림 주소는 추출한 경로의 IP에 묶여 있으므로 같은 경로(프록시)로 받는다.
+        source = discord.FFmpegOpusAudio(info.url, **ffmpeg_kwargs(info, plan, info.proxy))
         return info, plan, source
 
     async def _play(self, track: Track) -> None:
@@ -328,8 +328,9 @@ class GuildPlayer:
             return
 
         log.info(
-            "[%s] 재생: %s | %s (채널 %dkbps, 포맷 %s)",
-            self.guild.name, track.display, plan.describe(), plan.channel_kbps, info.format_id,
+            "[%s] 재생: %s | %s (채널 %dkbps, 포맷 %s, 경로 %s%s)",
+            self.guild.name, track.display, plan.describe(), plan.channel_kbps, info.format_id, info.route,
+            ", 우회 소스" if info.degraded else "",
         )
         self.bot.dispatch("hq_track_start", self, track, plan)
         self._notify()
@@ -346,11 +347,22 @@ class GuildPlayer:
         expected_longer = track.duration is None or track.duration > QUICK_FAIL_SECONDS * 2
         if self._after_error or (not interrupted and elapsed < QUICK_FAIL_SECONDS and expected_longer):
             track.extra.pop("stream", None)  # 만료된 주소일 수 있으니 다음엔 새로 받는다
+            routes = self.bot.youtube.routes
+            if not self._after_error and len(routes) > 1 and not track.extra.get("retried"):
+                # 추출은 됐는데 스트림이 막힌 경우: 이 경로를 쉬게 하고 다른 경로로 한 번 더 시도한다.
+                routes.mark_blocked(info.route, "스트림이 바로 끊김")
+                track.extra["retried"] = True
+                track.extra["avoid_routes"] = {info.route}
+                log.warning("[%s] '%s' 경로에서 스트림이 끊겨 다른 경로로 다시 시도합니다", self.guild.name, info.route)
+                self.queue.insert(0, track)
+                return
             detail = str(self._after_error) if self._after_error else "스트림이 바로 끊겼습니다"
             await self._on_failure(track, f"재생 중 문제가 발생했습니다: {detail}")
             return
 
         self._failures = 0
+        track.extra.pop("retried", None)
+        track.extra.pop("avoid_routes", None)
         if self._stop_requested:
             return
         if self.loop_mode is LoopMode.ONE and not self._skip_requested:
@@ -360,6 +372,8 @@ class GuildPlayer:
 
     async def _on_failure(self, track: Track, message: str) -> None:
         self._failures += 1
+        track.extra.pop("retried", None)
+        track.extra.pop("avoid_routes", None)
         log.warning("[%s] 재생 실패 (%d회 연속): %s — %s", self.guild.name, self._failures, track.display, message)
         if self._failures >= MAX_CONSECUTIVE_FAILURES and self.queue:
             dropped = len(self.queue)

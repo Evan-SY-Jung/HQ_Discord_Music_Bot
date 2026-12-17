@@ -113,6 +113,8 @@ def now_playing_embed(player: "GuildPlayer | None", *, autoplay: bool = False, p
         lines.append(f"신청: {requester}")
     if player.current_plan:
         lines.append(f"음질: {player.current_plan.describe()} (채널 {player.current_plan.channel_kbps}kbps)")
+    if player.current_info and player.current_info.degraded:
+        lines.append("⚠️ 유튜브 차단으로 음질이 낮은 우회 소스를 쓰고 있습니다. `/음질` 을 확인해 주세요.")
     embed = discord.Embed(title=title, description="\n".join(lines), color=ACCENT)
     if track.thumbnail:
         embed.set_thumbnail(url=track.thumbnail)

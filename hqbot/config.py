@@ -52,6 +52,10 @@ class Config:
     ytdlp_format: str
     ytdlp_cookies_file: str | None
     ytdlp_proxy: str | None
+    warp_proxy: str | None
+    route_order: tuple[str, ...]
+    route_cooldown: int
+    fallback_clients: tuple[str, ...]
     ytmusic_language: str
 
     @classmethod
@@ -70,11 +74,31 @@ class Config:
         if cookies and not Path(cookies).is_file():
             raise RuntimeError(f"YTDLP_COOKIES_FILE 경로에 파일이 없습니다: {cookies}")
 
+        # 유튜브 스트림 주소는 추출한 IP에 묶여 있어 ffmpeg 도 같은 프록시를 거쳐야 하는데,
+        # ffmpeg 는 http:// 프록시만 쓸 수 있다.
         proxy = _str("YTDLP_PROXY")
         if proxy and not proxy.lower().startswith("http://"):
-            # 유튜브 스트림 주소는 추출한 IP에 묶여 있어 ffmpeg 도 같은 프록시를 거쳐야 하는데,
-            # ffmpeg 는 http:// 프록시만 쓸 수 있다.
             raise RuntimeError("YTDLP_PROXY 는 http://사용자:비밀번호@주소:포트 형식의 HTTP 프록시만 지원합니다.")
+        warp_proxy = _str("WARP_PROXY")
+        if warp_proxy and not warp_proxy.lower().startswith("http://"):
+            raise RuntimeError("WARP_PROXY 는 http://주소:포트 형식의 HTTP 프록시만 지원합니다.")
+
+        order = tuple(
+            name.strip().lower()
+            for name in (_str("YOUTUBE_ROUTE_ORDER") or "proxy,warp,direct").split(",")
+            if name.strip()
+        )
+        raw_clients = (_str("YTDLP_FALLBACK_CLIENTS") or "web_music,web_embedded,mweb").lower()
+        fallback_clients = (
+            ()
+            if raw_clients in ("off", "none", "false", "0")
+            else tuple(c.strip() for c in raw_clients.split(",") if c.strip())
+        )
+        unknown = [name for name in order if name not in ("proxy", "warp", "direct")]
+        if unknown or not order:
+            raise RuntimeError(
+                "YOUTUBE_ROUTE_ORDER 에는 proxy, warp, direct 만 쉼표로 구분해 넣을 수 있습니다."
+            )
 
         dev_guild = _str("DEV_GUILD_ID")
         return cls(
@@ -92,5 +116,9 @@ class Config:
             ytdlp_format=_str("YTDLP_FORMAT") or "bestaudio[acodec=opus]/bestaudio/best",
             ytdlp_cookies_file=cookies,
             ytdlp_proxy=proxy,
+            warp_proxy=warp_proxy,
+            route_order=order,
+            route_cooldown=max(60, _int("ROUTE_COOLDOWN_SECONDS", 1800)),
+            fallback_clients=fallback_clients,
             ytmusic_language=_str("YTMUSIC_LANGUAGE") or "ko",
         )

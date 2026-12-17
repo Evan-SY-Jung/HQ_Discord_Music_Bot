@@ -7,4 +7,9 @@ if [ "${YTDLP_AUTO_UPDATE:-true}" = "true" ]; then
         || echo "yt-dlp 업데이트에 실패해 설치된 버전으로 실행합니다."
 fi
 
+# 다른 명령이 주어지면 그것을 실행한다. 예: docker compose run --rm bot python -m hqbot.doctor
+if [ "$#" -gt 0 ]; then
+    exec "$@"
+fi
+
 exec python -m hqbot

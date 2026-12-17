@@ -5,7 +5,8 @@ from hqbot.config import Config
 ENV_KEYS = [
     "DISCORD_TOKEN", "DEV_GUILD_ID", "MAX_BITRATE_KBPS", "AUTO_RAISE_CHANNEL_BITRATE", "MESSAGE_CONTENT_INTENT",
     "IDLE_TIMEOUT_SECONDS", "MAX_PLAYLIST_TRACKS", "MAX_QUEUE_SIZE", "DATA_DIR", "LOG_LEVEL", "YTDLP_FORMAT",
-    "YTDLP_COOKIES_FILE", "YTDLP_PROXY", "YTMUSIC_LANGUAGE",
+    "YTDLP_COOKIES_FILE", "YTDLP_PROXY", "YTMUSIC_LANGUAGE", "WARP_PROXY", "YOUTUBE_ROUTE_ORDER",
+    "ROUTE_COOLDOWN_SECONDS", "YTDLP_FALLBACK_CLIENTS",
 ]
 
 
@@ -53,4 +54,28 @@ def test_missing_cookie_file_is_reported(monkeypatch):
     monkeypatch.setenv("DISCORD_TOKEN", "t")
     monkeypatch.setenv("YTDLP_COOKIES_FILE", "nope/cookies.txt")
     with pytest.raises(RuntimeError, match="YTDLP_COOKIES_FILE"):
+        Config.from_env()
+
+
+def test_route_settings(monkeypatch):
+    monkeypatch.setenv("DISCORD_TOKEN", "t")
+    config = Config.from_env()
+    assert config.route_order == ("proxy", "warp", "direct")
+    assert config.warp_proxy is None
+    assert config.fallback_clients == ("web_music", "web_embedded", "mweb")
+
+    monkeypatch.setenv("WARP_PROXY", "http://warp:1080")
+    monkeypatch.setenv("YOUTUBE_ROUTE_ORDER", "direct, warp")
+    monkeypatch.setenv("YTDLP_FALLBACK_CLIENTS", "off")
+    config = Config.from_env()
+    assert (config.warp_proxy, config.route_order, config.fallback_clients) == (
+        "http://warp:1080", ("direct", "warp"), (),
+    )
+
+    monkeypatch.setenv("YOUTUBE_ROUTE_ORDER", "direct,vpn")
+    with pytest.raises(RuntimeError, match="YOUTUBE_ROUTE_ORDER"):
+        Config.from_env()
+    monkeypatch.setenv("YOUTUBE_ROUTE_ORDER", "direct")
+    monkeypatch.setenv("WARP_PROXY", "socks5://warp:1080")
+    with pytest.raises(RuntimeError, match="WARP_PROXY"):
         Config.from_env()

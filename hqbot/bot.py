@@ -104,6 +104,7 @@ class HQBot(commands.Bot):
         log.info("로그인: %s (서버 %d곳) · HQ Music Bot v%s", self.user, len(self.guilds), __version__)
         if self.user is not None:
             log.info("초대 링크: %s", discord.utils.oauth_url(self.user.id, permissions=INVITE_PERMISSIONS))
+        log.info("유튜브 경로: %s", self.youtube.routes.describe())
         for warning in startup_checks():
             log.warning(warning)
 

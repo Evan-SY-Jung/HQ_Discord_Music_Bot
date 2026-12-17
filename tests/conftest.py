@@ -21,5 +21,9 @@ def config(tmp_path: Path) -> Config:
         ytdlp_format="bestaudio[acodec=opus]/bestaudio/best",
         ytdlp_cookies_file=None,
         ytdlp_proxy=None,
+        warp_proxy=None,
+        route_order=("proxy", "warp", "direct"),
+        route_cooldown=1800,
+        fallback_clients=(),
         ytmusic_language="ko",
     )

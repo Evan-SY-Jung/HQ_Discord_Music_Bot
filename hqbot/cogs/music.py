@@ -15,6 +15,7 @@ from ..models import LoopMode, Track
 from ..player import GuildPlayer, humans_in
 from ..quality import PlaybackPlan
 from ..sources import SourceError
+from ..sources.routes import ROUTE_LABELS
 
 if TYPE_CHECKING:
     from ..bot import HQBot
@@ -322,6 +323,16 @@ class Music(commands.Cog):
                 source_bits.append(f"{info.asr / 1000:g}kHz")
             embed.add_field(name="지금 곡 원본", value=" · ".join(source_bits), inline=True)
             embed.add_field(name="처리 방식", value=plan.describe(), inline=True)
+            embed.add_field(name="유튜브 경로", value=ROUTE_LABELS.get(info.route, info.route), inline=True)
+            if info.degraded:
+                embed.add_field(
+                    name="⚠️ 우회 소스 사용 중",
+                    value=(
+                        "모든 접속 경로에서 유튜브가 고음질 소스를 막아, 음질이 낮은 우회 소스로 재생하고 있습니다. "
+                        "서버에서 `python -m hqbot.doctor` 로 경로 상태를 점검해 주세요."
+                    ),
+                    inline=False,
+                )
             embed.add_field(name="이유", value=plan.reason, inline=False)
 
         embed.set_footer(
