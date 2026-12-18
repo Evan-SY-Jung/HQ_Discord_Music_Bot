@@ -285,6 +285,78 @@ def test_songs_stored_before_premium_was_enabled_are_fetched_again(youtube, conf
     assert YouTube(config).fetch(URL).route == "cache"   # 이후에는 보관된 프리미엄 파일을 쓴다
 
 
+def test_renewed_cookies_recheck_a_track_cached_during_premium_pause(premium_youtube):
+    yt = premium_youtube
+    yt._premium_paused_until = time.monotonic() + 3600
+    normal = yt.fetch(URL)
+    assert normal.format_id == "251" and not normal.premium_tried
+    assert yt.fetch(URL).route == "cache" and premium_requests() == 0
+    yt.cookies.path.write_text("# Netscape HTTP Cookie File\n# new session\n")
+    assert yt.fetch(URL).format_id == "774" and premium_requests() == 1
+
+
+@pytest.mark.parametrize("partial", [b"", b"{}", b"\xff"])
+def test_cached_track_plays_while_cookie_file_is_unreadable(premium_youtube, partial):
+    yt = premium_youtube
+    original = yt.fetch(URL)
+    yt.cookies.path.write_bytes(partial)
+    cached = yt.fetch(URL)
+    assert cached.route == "cache" and cached.url == original.url and cached.format_id == "774"
+    with pytest.raises(SourceError, match="쿠키 파일"):
+        yt.fetch("https://www.youtube.com/watch?v=another0001")
+    assert len(DownloadingYDL.sessions) == 1
+    yt.cookies.path.write_text("# Netscape HTTP Cookie File\n# restored\n")
+    assert yt.fetch(URL).route == "cache" and len(DownloadingYDL.sessions) == 1
+
+
+def test_premium_timeout_does_not_pin_the_normal_track(premium_youtube, monkeypatch):
+    yt = premium_youtube
+    run = yt._run
+    attempts = 0
+
+    def flaky(*args, **kwargs):
+        nonlocal attempts
+        if kwargs.get("format") == youtube_module.PREMIUM_FORMAT:
+            attempts += 1
+            if attempts <= 2:
+                raise yt_dlp.utils.DownloadError("Connection timed out")
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(yt, "_run", flaky)
+    normal = yt.fetch(URL)
+    assert normal.format_id == "251" and not normal.premium_tried
+    assert yt.fetch(URL).route == "cache"
+    assert len(DownloadingYDL.sessions) == 1 and yt._premium_misses == 0
+    assert yt.fetch(URL).format_id == "774"
+    assert yt.fetch(URL).route == "cache" and attempts == 3
+
+
+def test_negative_format_check_is_reused_until_session_changes(premium_youtube):
+    yt = premium_youtube
+    PremiumYDL.no_premium_version.add("abc123def45")
+    assert yt.fetch(URL).format_id == "251"
+    assert yt.fetch(URL).route == "cache" and premium_requests() == 1
+    PremiumYDL.no_premium_version.clear()
+    yt.cookies.path.write_text("# Netscape HTTP Cookie File\n# different session\n")
+    assert yt.fetch(URL).format_id == "774" and premium_requests() == 2
+
+
+def test_invalid_session_and_login_challenge_stop_route_retries(premium_youtube, monkeypatch):
+    yt = premium_youtube
+    calls = []
+
+    def rejected(*args, **kwargs):
+        calls.append(args)
+        yt.cookies_expired = True
+        raise yt_dlp.utils.DownloadError("Sign in to confirm you're not a bot")
+
+    monkeypatch.setattr(yt, "_run", rejected)
+    with pytest.raises(SourceError, match="로그인 세션"):
+        yt.fetch(URL)
+    assert len(calls) == 1
+    assert not yt.routes.is_cooling("direct")
+
+
 def test_premium_setting_without_cookies_does_nothing(youtube, config):
     object.__setattr__(config, "ytmusic_premium", True)
     assert YouTube(config).premium_enabled is False

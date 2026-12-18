@@ -9,7 +9,7 @@ import logging
 import os
 import re
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, Iterable
 
 import yt_dlp
@@ -31,6 +31,14 @@ PREMIUM_FORMAT = "774/141"
 PREMIUM_FORMAT_IDS = ("774", "141")
 PREMIUM_MISSES_BEFORE_PAUSE = 5
 PREMIUM_PAUSE_SECONDS = 6 * 3600
+
+
+@dataclass(frozen=True)
+class _PremiumCheck:
+    """확인하지 못한 경우와 해당 영상에 포맷이 없는 경우를 구별한다."""
+
+    stream: tuple[dict[str, Any], Route] | None = None
+    format_missing: bool = False
 
 
 class _QuietLogger:
@@ -70,7 +78,7 @@ def friendly_error(exc: Exception) -> str:
     lowered = text.lower()
     if "sign in to confirm" in lowered or "not a bot" in lowered:
         return (
-            "유튜브가 이 서버의 IP를 봇으로 의심해 차단했습니다. "
+            "유튜브가 로그인 또는 봇 확인을 요구했습니다. "
             "README 의 '유튜브 차단 대응' 항목을 확인해 주세요."
         )
     if "private video" in lowered:
@@ -89,14 +97,17 @@ def friendly_error(exc: Exception) -> str:
 
 
 class YouTube:
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, *, persist_cookies: bool = True) -> None:
         self._config = config
         self.routes: RouteBook = build_routes(
             list(config.route_order), config.ytdlp_proxy, config.warp_proxy, config.route_cooldown
         )
         self.cookies_expired = False
         # 여러 yt-dlp 실행이 쿠키 하나를 같이 쓰게 한다(동시에 저장하다 서로 덮어쓰지 않도록).
-        self.cookies = CookieStore(config.ytdlp_cookies_file) if config.ytdlp_cookies_file else None
+        self.cookies = (
+            CookieStore(config.ytdlp_cookies_file, persist=persist_cookies)
+            if config.ytdlp_cookies_file else None
+        )
         self.cache = AudioCache(config.cache_dir, config.cache_max_mb * 1024 * 1024)
         self._premium_misses = 0
         self._premium_paused_until = 0.0
@@ -109,15 +120,29 @@ class YouTube:
         """프리미엄 음원을 먼저 시도할지. 프리미엄 계정의 쿠키가 있어야 의미가 있다."""
         return bool(self._config.ytmusic_premium and self._config.ytdlp_cookies_file)
 
-    def _try_premium(self, url: str, avoid: Iterable[str], download: bool) -> tuple[dict[str, Any], Route] | None:
-        """유튜브 뮤직 클라이언트로 프리미엄 전용 256kbps 음원을 요청한다. 없으면 None.
+    @property
+    def _premium_ready(self) -> bool:
+        return (
+            self.premium_enabled
+            and not self.cookies_expired
+            and time.monotonic() >= self._premium_paused_until
+        )
+
+    def _check_login_error(self, exc: Exception) -> None:
+        text = str(exc).lower()
+        if self.cookies_expired and ("not a bot" in text or "sign in to confirm" in text):
+            # 계정 오류에서는 같은 쿠키를 다른 경로와 클라이언트로 반복 전송하지 않는다.
+            raise SourceError("유튜브 로그인 세션의 쿠키가 만료되었거나 무효화됐습니다. 새 쿠키로 교체해 주세요.") from exc
+
+    def _try_premium(self, url: str, avoid: Iterable[str], download: bool) -> _PremiumCheck:
+        """유튜브 뮤직 클라이언트로 프리미엄 전용 256kbps 음원을 요청한다.
 
         프리미엄 음원은 그 계정의 쿠키로 유튜브 뮤직 클라이언트에 요청할 때만 나온다.
         계정이 프리미엄이 아니면 계속 헛요청이 되므로, 연달아 실패하면 한동안 시도하지 않는다.
         """
         video_id = video_id_from_url(url)
-        if not self.premium_enabled or not video_id or time.monotonic() < self._premium_paused_until:
-            return None
+        if not self._premium_ready or not video_id:
+            return _PremiumCheck()
         route = self.routes.ordered(avoid)[0]
         try:
             info = self._run(
@@ -130,9 +155,13 @@ class YouTube:
                 extractor_retries=0,
             )
         except yt_dlp.utils.DownloadError as exc:
-            log.debug("프리미엄 음원 없음 (%s): %s", video_id, str(exc)[:120])
+            self._check_login_error(exc)
+            if "requested format is not available" not in str(exc).lower():
+                # 일시적인 오류는 포맷 부재로 기록하거나 계정 실패 횟수에 넣지 않는다.
+                log.debug("프리미엄 음원 확인 실패 (%s)", video_id)
+                return _PremiumCheck()
             if self._premium_confirmed:
-                return None
+                return _PremiumCheck(format_missing=True)
             self._premium_misses += 1
             if self._premium_misses >= PREMIUM_MISSES_BEFORE_PAUSE:
                 self._premium_paused_until = time.monotonic() + PREMIUM_PAUSE_SECONDS
@@ -141,12 +170,12 @@ class YouTube:
                     "프리미엄 음원을 연달아 받지 못해 6시간 동안 일반 음원만 사용합니다. "
                     "쿠키의 계정이 유튜브 프리미엄인지, 쿠키가 만료되지 않았는지 확인해 주세요."
                 )
-            return None
+            return _PremiumCheck(format_missing=True)
         if not info or str(info.get("format_id")) not in PREMIUM_FORMAT_IDS:
-            return None
+            return _PremiumCheck()
         self._premium_misses = 0
         self._premium_confirmed = True
-        return info, route
+        return _PremiumCheck(stream=(info, route))
 
     def _options(self, route: Route | None = None, **overrides: Any) -> dict[str, Any]:
         opts: dict[str, Any] = {
@@ -178,10 +207,18 @@ class YouTube:
 
     def _refresh_cookies(self) -> None:
         """쿠키 파일이 새것으로 바뀌었으면 다시 읽고, 만료 표시와 프리미엄 쉬기를 풀어 준다."""
-        if self.cookies is not None and self.cookies.refresh():
+        if self.cookies is None:
+            return
+        try:
+            changed = self.cookies.refresh()
+        except (OSError, UnicodeError) as exc:
+            raise SourceError("유튜브 쿠키 파일을 읽지 못했습니다. 파일 교체가 끝난 뒤 다시 시도해 주세요.") from exc
+        if changed:
             self.cookies_expired = False
+            self._premium_confirmed = False
             self._premium_misses = 0
             self._premium_paused_until = 0.0
+            self.cache.reset_premium_checks()
 
     def _should_stream(self, raw: dict[str, Any]) -> bool:
         """내려받지 않고 바로 스트리밍해야 하는 경우(실시간 방송, 아주 긴 영상)."""
@@ -232,6 +269,7 @@ class YouTube:
             try:
                 info = self._run(route, target, download, **overrides)
             except yt_dlp.utils.DownloadError as exc:
+                self._check_login_error(exc)
                 kind = classify_error(str(exc))
                 if kind == "video":
                     raise SourceError(friendly_error(exc)) from exc
@@ -282,6 +320,7 @@ class YouTube:
                         extractor_retries=0,
                     )
                 except yt_dlp.utils.DownloadError as exc:
+                    self._check_login_error(exc)
                     log.debug("우회 클라이언트 %s (%s) 실패: %s", client, route.label, str(exc)[:120])
                     continue
                 if info and (info.get("url") or info.get("requested_formats") or info.get("requested_downloads")):
@@ -293,21 +332,44 @@ class YouTube:
 
     def fetch(self, url: str, avoid: Iterable[str] = ()) -> StreamInfo:
         """재생할 음원을 준비한다(블로킹). 보관된 파일 → 내려받기 → (방송·긴 영상은) 스트리밍 순."""
-        cached = self.cache.lookup(video_id_from_url(url), require_premium_tried=self.premium_enabled)
-        if cached is not None:
+        video_id = video_id_from_url(url)
+        try:
+            self._refresh_cookies()
+        except SourceError:
+            cached = self.cache.lookup(video_id)
+            if cached is not None:
+                return cached
+            raise
+        cached = self.cache.lookup(video_id)
+        if cached and (
+            not self._premium_ready or str(cached.format_id) in PREMIUM_FORMAT_IDS or cached.premium_tried
+        ):
             return cached
-        info = self.extract_stream(url, avoid, download=True)
-        if info.local:
+        try:
+            info = self.extract_stream(url, avoid, download=True, cached=cached)
+        except SourceError:
+            if cached and os.path.isfile(cached.url):
+                return cached
+            raise
+        if info.local and info is not cached:
             self.cache.store(info)
             self.cache.evict()
         return info
 
-    def extract_stream(self, url: str, avoid: Iterable[str] = (), download: bool = False) -> StreamInfo:
+    def extract_stream(
+        self, url: str, avoid: Iterable[str] = (), download: bool = False, *, cached: StreamInfo | None = None
+    ) -> StreamInfo:
         """오디오 스트림 정보를 얻는다(블로킹). download=True 면 파일로 내려받아 그 경로를 돌려준다."""
+        self._refresh_cookies()
         degraded = False
         premium = self._try_premium(url, avoid, download)
-        if premium is not None:
-            info, route = premium
+        if premium.stream is not None:
+            info, route = premium.stream
+        elif cached and os.path.isfile(cached.url):
+            # 재확인에 실패해도 이미 보유한 일반 음원을 다시 내려받지 않는다.
+            if premium.format_missing and not self.cookies_expired and not cached.degraded:
+                return replace(cached, premium_tried=True)
+            return cached
         else:
             try:
                 info, route = self._extract(url, avoid, download)
@@ -331,7 +393,7 @@ class YouTube:
             route=route.name,
             proxy=route.proxy,
             degraded=degraded,
-            premium_tried=self.premium_enabled,
+            premium_tried=(premium.stream is not None or premium.format_missing) and not self.cookies_expired,
         )
 
     def search_first(self, query: str) -> Track | None:

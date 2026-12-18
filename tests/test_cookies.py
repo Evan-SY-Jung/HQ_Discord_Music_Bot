@@ -83,6 +83,44 @@ def test_replaced_file_is_read_again_instead_of_overwritten(tmp_path):
     running.close()  # 진행 중이던 실행이 끝나도 새 파일을 덮지 않는다
     assert value_in(path) == "fresh-export-from-incognito"
     assert {c.value for c in store.jar} == {"fresh-export-from-incognito"}
+    assert store.refresh()  # 저장 중에 바뀌어도 상위 코드에서 만료 표시를 해제해야 한다
+    assert not store.refresh()
+
+
+def test_saving_preserves_session_cookies_for_the_next_request(tmp_path):
+    path = tmp_path / "cookies.txt"
+    path.write_text(HEADER + ".example.invalid\tTRUE\t/\tTRUE\t0\tsession\ttest\n")
+    store = CookieStore(path)
+    for _ in range(2):
+        store.save()
+        cookies = store.jar.get_cookies_for_url("https://example.invalid/")
+        assert [(c.name, c.expires) for c in cookies] == [("session", None)]
+    assert next(iter(CookieStore(path).jar)).expires is None
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_diagnostic_session_does_not_overwrite_bot_cookies(tmp_path, config):
+    path = tmp_path / "cookies.txt"
+    write_cookies(path, "original")
+    object.__setattr__(config, "ytdlp_cookies_file", str(path))
+    diagnostic = YouTube(config, persist_cookies=False)
+    diagnostic.cookies.jar.set_cookie(make_cookie("diagnostic"))
+    diagnostic.cookies.save()
+    assert value_in(path) == "original"
+
+
+def test_partial_replacement_does_not_clear_memory_or_get_overwritten(tmp_path):
+    path = tmp_path / "cookies.txt"
+    write_cookies(path, "old")
+    store = CookieStore(path)
+    path.write_bytes(b"")
+    store.save()
+    assert path.read_bytes() == b""
+    assert {cookie.value for cookie in store.jar} == {"old"}
+    write_cookies(path, "replacement")
+    assert store.refresh()
+    assert {cookie.value for cookie in store.jar} == {"replacement"}
 
 
 def test_youtube_picks_up_new_cookies_without_a_restart(tmp_path, config):

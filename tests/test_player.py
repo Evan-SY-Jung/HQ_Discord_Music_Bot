@@ -262,6 +262,21 @@ async def test_repeated_failures_clear_the_queue_instead_of_spamming(env):
     await player.close()
 
 
+async def test_autoplay_stops_after_failures_until_manual_add(env):
+    player = make_player(env)
+    player.set_autoplay(True)
+    player._last_played = song(1)
+    env.bot.ytmusic.radio_tracks = [song(7)]
+    player._failures = player_module.MAX_CONSECUTIVE_FAILURES
+    object.__setattr__(env.bot.config, "idle_timeout", 0.02)
+    assert await player._next_track() is None
+    assert player.autoplay and env.bot.store.get_autoplay(env.guild.id)
+    player.add([song(2)])
+    assert (await player._next_track()).title == "곡2"
+    assert (await player._next_track()).title == "곡7"
+    await player.close()
+
+
 async def test_queue_helpers(env):
     player = make_player(env, FakeVoice(hold=True))
     player.add([song(n) for n in range(1, 6)])

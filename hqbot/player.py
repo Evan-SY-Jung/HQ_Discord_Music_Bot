@@ -300,7 +300,12 @@ class GuildPlayer:
             if self.queue:
                 return self.queue.pop(0)
 
-            if self.autoplay and not self._stop_requested and humans_in(self.channel) > 0:
+            if (
+                self.autoplay
+                and self._failures < MAX_CONSECUTIVE_FAILURES
+                and not self._stop_requested
+                and humans_in(self.channel) > 0
+            ):
                 await self._fill_autoplay()
                 if self.queue:
                     continue
@@ -538,6 +543,8 @@ class GuildPlayer:
             dropped = len(self.queue)
             self.queue.clear()
             message += f"\n연속 {self._failures}곡 재생에 실패해 남은 대기열 {dropped}곡을 비웠습니다."
+        if self._failures == MAX_CONSECUTIVE_FAILURES and self.autoplay:
+            message += "\n자동 재생을 잠시 멈췄습니다. 곡을 직접 추가하면 다시 시도합니다."
         self.bot.dispatch("hq_track_error", self, track, message)
         self._notify()
         await asyncio.sleep(1)  # 실패가 이어질 때 빠르게 반복되지 않게 한다

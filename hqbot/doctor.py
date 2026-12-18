@@ -74,18 +74,20 @@ def exit_address(route: Route) -> str:
     return text + ")"
 
 
-def sample_playback(info: StreamInfo) -> str:
+def sample_playback(info: StreamInfo, *, max_kbps: int = 384) -> str:
     """봇이 재생할 때와 같은 옵션으로 ffmpeg 를 돌려 3초 분량의 패킷을 받아 본다."""
-    plan = plan_playback(info, channel_bitrate_bps=384_000, max_kbps=384)
+    plan = plan_playback(info, channel_bitrate_bps=384_000, max_kbps=max_kbps)
     source = discord.FFmpegOpusAudio(info.url, **ffmpeg_kwargs(info, plan, info.proxy))
     packets = 0
     size = 0
     started = time.monotonic()
     try:
-        while packets < SAMPLE_PACKETS + 2 and time.monotonic() - started < 30:
+        while packets < SAMPLE_PACKETS and time.monotonic() - started < 30:
             data = source.read()
             if not data:
                 break
+            if data.startswith((b"OpusHead", b"OpusTags")):
+                continue
             packets += 1
             size += len(data)
     finally:
@@ -93,7 +95,7 @@ def sample_playback(info: StreamInfo) -> str:
     if packets < SAMPLE_PACKETS // 2:
         return f"실패 (패킷 {packets}개만 수신)"
     kbps = size * 8 / (packets * 0.02) / 1000
-    return f"정상 · {plan.describe()} · 실제 {kbps:.0f}kbps"
+    return f"정상 · {plan.describe()} · FFmpeg 출력 평균 {kbps:.0f}kbps"
 
 
 def test_tracks(config: Config) -> list[tuple[str, str]]:
@@ -140,7 +142,8 @@ def check_route(config: Config, route: Route, tracks: list[tuple[str, str]]) -> 
     stream_ok = False
     # 보관함에 있는 파일이 결과를 가리지 않도록 경로마다 빈 임시 폴더에 받는다.
     with tempfile.TemporaryDirectory(prefix="hq-doctor-") as folder:
-        youtube = YouTube(replace(config, data_dir=Path(folder)))
+        # 점검 프로세스가 실행 중인 봇의 로그인 파일을 덮어쓰지 않도록 한다.
+        youtube = YouTube(replace(config, data_dir=Path(folder)), persist_cookies=False)
         youtube.routes = RouteBook([Route(route.name, route.proxy)])  # 다른 경로로 넘어가지 않게 고정
         for name, url in tracks:
             started = time.monotonic()
@@ -166,11 +169,12 @@ def check_route(config: Config, route: Route, tracks: list[tuple[str, str]]) -> 
         target = first or fallback
         if target is not None:
             try:
-                result = sample_playback(target)
+                result = sample_playback(target, max_kbps=config.max_bitrate_kbps)
             except Exception as exc:
                 result = f"실패 ({type(exc).__name__}: {str(exc)[:80]})"
             stream_ok = result.startswith("정상")
-            print(f"  재생 시험{'(우회 소스)' if first is None else ''}: {result}")
+            print(f"  로컬 재생 시험(채널 384kbps 가정, 봇 상한 {config.max_bitrate_kbps}kbps) · {result}")
+            print("  실제 음성 채널 설정과 곡별 변환 여부는 디스코드 /음질에서 확인하세요.")
         if youtube.cookies_expired:
             print("  ⚠ 쿠키가 만료되었습니다. 새로 내보내서 교체해 주세요.")
         if youtube.premium_enabled and passed and not premium_hits:

@@ -30,7 +30,13 @@ class AudioCache:
         self.directory = Path(directory)
         self.max_bytes = max(0, max_bytes)
         self._lock = threading.Lock()
+        self._premium_checks_since = 0.0
         self.directory.mkdir(parents=True, exist_ok=True)
+
+    def reset_premium_checks(self) -> None:
+        """로그인 파일을 교체하면 이전 계정에서 확인한 일반 음원의 포맷을 다시 확인한다."""
+        with self._lock:
+            self._premium_checks_since = time.time()
 
     def _meta_path(self, video_id: str) -> Path:
         return self.directory / f"{video_id}.json"
@@ -56,7 +62,8 @@ class AudioCache:
                 audio.unlink(missing_ok=True)
                 meta_path.unlink(missing_ok=True)
                 return None
-            if require_premium_tried and not meta.get("premium_tried"):
+            checked = bool(meta.get("premium_tried")) and meta.get("saved_at", 0) >= self._premium_checks_since
+            if require_premium_tried and not checked:
                 return None
             for path in (audio, meta_path):
                 try:
@@ -72,7 +79,7 @@ class AudioCache:
                 size=audio.stat().st_size,
                 extractor=meta.get("extractor") or "Youtube",
                 degraded=bool(meta.get("degraded")),
-                premium_tried=bool(meta.get("premium_tried")),
+                premium_tried=checked,
                 **fields,
             )
 
