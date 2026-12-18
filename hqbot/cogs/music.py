@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import sqlite3
 from typing import TYPE_CHECKING
 
 import discord
@@ -380,6 +381,47 @@ class Music(commands.Cog):
             interaction, ui.info_embed(f"⏩ **{format_duration(seconds)}** 위치로 옮겼습니다."),
             ephemeral=self._quiet(interaction),
         )
+
+    async def restore_interrupted(self, guild: discord.Guild, member: discord.Member, text_id: int | None) -> int:
+        if not self.can_manage(member) or not self.bot.config.youtube_recovery_seconds:
+            raise SourceError("복구 기능이 켜진 서버에서 서버 관리 권한이 필요합니다.")
+        manager = self.bot.players
+
+        def available() -> None:
+            current = manager.get(guild.id)
+            if current and (current.current or current.queue):
+                raise SourceError("현재 재생 중이거나 대기 중인 곡이 있습니다. 중복 복구하지 않았습니다.")
+
+        available()
+        if not self.bot.store.interrupted(guild.id):
+            raise SourceError("24시간 이내에 저장된 복구 목록이 없습니다.")
+        if not await asyncio.to_thread(self.bot.youtube.session_ready):
+            raise SourceError("아직 인증 확인 또는 요청 제한 대기 중입니다. 저장 목록을 유지합니다.")
+        channel, move = self.check_voice(guild, member)
+        if move:
+            raise SourceError("봇이 있는 음성 채널에서 다시 시도해 주세요.")
+        available()
+        player = await manager.ensure(guild, channel, text_id)
+        # await 사이에 새 요청이 왔거나 다른 관리자가 이미 복구했을 수 있다.
+        available()
+        if manager.get(guild.id) is not player or player.channel != channel:
+            raise SourceError("음성 연결이 변경됐습니다. 다시 시도해 주세요.")
+        tracks = self.bot.store.interrupted(guild.id)
+        if not tracks:
+            raise SourceError("복구 목록이 이미 처리됐거나 만료됐습니다.")
+        player.restore_queue(tracks)
+        return len(tracks)
+
+    @app_commands.command(name="대기열복구", description="인증 문제로 중단된 대기열을 24시간 이내에 복구합니다.")
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.guild_only()
+    async def recover_queue(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        try:
+            count = await self.restore_interrupted(interaction.guild, interaction.user, interaction.channel_id)
+        except sqlite3.Error:
+            raise SourceError("복구 목록을 확인할 수 없습니다. 저장소 상태를 확인해 주세요.") from None
+        await interaction.followup.send(f"{count}곡을 순서대로 대기열에 넣었습니다.", ephemeral=True)
 
     @app_commands.command(name="플리저장", description="지금 곡과 대기열을 플레이리스트로 저장합니다.")
     @app_commands.rename(name="이름")

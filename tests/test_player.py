@@ -332,17 +332,18 @@ async def test_session_timeout_disconnects_without_draining_queue_or_autoplay(en
     assert any(e[0] == "hq_player_closed" and e[2] == "idle" for e in env.events)
 
 
-async def test_repeated_failures_clear_the_queue_instead_of_spamming(env):
+async def test_three_unavailable_videos_preserve_the_rest_in_order(env, monkeypatch):
+    monkeypatch.setattr(player_module, "FAILURE_BACKOFF_SECONDS", 0.02)
     player = make_player(env)
-    for n in range(1, 11):
-        env.bot.youtube.fail.add(f"https://www.youtube.com/watch?v=id{n:09d}")
+    for n in range(1, 4):
+        env.bot.youtube.fail.add(song(n).playback_url)
     player.add([song(n) for n in range(1, 11)])
     player.start()
-    async with asyncio.timeout(8):
-        while player.queue or player.current:
-            await asyncio.sleep(0.05)
+    await settle(player, 7, timeout=6)
+    assert player.voice.played == [url(n) for n in range(4, 11)]
+    assert player._failures == 0
     errors = [e for e in env.events if e[0] == "hq_track_error"]
-    assert len(errors) == 3 and "비웠습니다" in errors[-1][3]
+    assert len(errors) == 3 and "7곡을 유지" in errors[-1][3]
     await player.close()
 
 

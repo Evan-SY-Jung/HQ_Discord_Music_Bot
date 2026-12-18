@@ -3,6 +3,7 @@ import pytest
 from hqbot.config import Config
 
 ENV_KEYS = [
+    "YOUTUBE_STANDARD_AUTH", "YOUTUBE_RECOVERY_SECONDS",
     "DISCORD_TOKEN", "DEV_GUILD_ID", "MAX_BITRATE_KBPS", "AUTO_RAISE_CHANNEL_BITRATE", "MESSAGE_CONTENT_INTENT",
     "IDLE_TIMEOUT_SECONDS", "MAX_PLAYLIST_TRACKS", "MAX_QUEUE_SIZE", "DATA_DIR", "LOG_LEVEL", "YTDLP_FORMAT",
     "YTDLP_COOKIES_FILE", "YTDLP_PROXY", "YTMUSIC_LANGUAGE", "WARP_PROXY", "YOUTUBE_ROUTE_ORDER",
@@ -26,9 +27,13 @@ def test_defaults(monkeypatch):
     assert config.ytdlp_format.startswith("bestaudio[acodec=opus]")
     assert config.dev_guild_id is None
     assert not config.youtube_session_guard
+    assert not config.youtube_standard_auth
 
 
 def test_session_guard_requires_a_single_configured_route(monkeypatch, tmp_path):
+    monkeypatch.setenv("YOUTUBE_STANDARD_AUTH", "true")
+    with pytest.raises(RuntimeError, match="YOUTUBE_SESSION_GUARD"):
+        Config.from_env(require_token=False)
     monkeypatch.setenv("YOUTUBE_SESSION_GUARD", "true")
     with pytest.raises(RuntimeError, match="YTMUSIC_PREMIUM"):
         Config.from_env(require_token=False)
@@ -44,6 +49,7 @@ def test_session_guard_requires_a_single_configured_route(monkeypatch, tmp_path)
     monkeypatch.setenv("YTDLP_PROXY", "http://example.invalid")
     cfg = Config.from_env(require_token=False)
     assert cfg.youtube_session_guard and not cfg.fallback_clients
+    assert cfg.youtube_standard_auth
     assert cfg.route_order == ("proxy",)
 
 

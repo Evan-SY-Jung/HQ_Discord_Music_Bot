@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 import secrets
 import sqlite3
 import time
@@ -128,9 +130,15 @@ class Store:
                 checked_at REAL NOT NULL,
                 expires_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS interrupted_queues (
+                guild_id INTEGER PRIMARY KEY,
+                saved_at REAL NOT NULL,
+                tracks TEXT NOT NULL
+            );
             """
         )
         self._migrate()
+        self._purge_interrupted()
         self._db.commit()
 
     def _migrate(self) -> None:
@@ -141,6 +149,43 @@ class Store:
 
     def close(self) -> None:
         self._db.close()
+
+    def _purge_interrupted(self) -> None:
+        self._db.execute("DELETE FROM interrupted_queues WHERE saved_at <= ?", (time.time() - 86400,))
+
+    def save_interrupted(self, guild_id: int, tracks: list[Track]) -> int:
+        """서버별 1건. 임시 스트림, 링크, 헤더, 신청자 정보는 복구 데이터에 넣지 않는다."""
+        safe = []
+        for track in tracks:
+            video_id = track.video_id
+            if video_id and not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+                continue
+            if not video_id and (track.page_url or not track.title):
+                continue
+            title = track.title[:512]
+            artist = (track.artist or "")[:512] or None
+            if "://" in title or (artist and "://" in artist):
+                if not video_id:
+                    continue
+                title, artist = video_id, None
+            safe.append([title, artist, track.duration, video_id])
+        with self._db:
+            self._purge_interrupted()
+            if safe:
+                self._db.execute("INSERT OR REPLACE INTO interrupted_queues VALUES (?, ?, ?)",
+                                 (guild_id, time.time(), json.dumps(safe, ensure_ascii=False)))
+            else:
+                self._db.execute("DELETE FROM interrupted_queues WHERE guild_id = ?", (guild_id,))
+        return len(safe)
+
+    def interrupted(self, guild_id: int) -> list[Track]:
+        with self._db:
+            self._purge_interrupted()
+            row = self._db.execute("SELECT tracks FROM interrupted_queues WHERE guild_id = ?", (guild_id,)).fetchone()
+        if not row:
+            return []
+        return [Track(title=t, artist=a, duration=d, video_id=v, origin="playlist")
+                for t, a, d, v in json.loads(row[0])]
 
     def _ensure_row(self, guild_id: int) -> None:
         self._db.execute("INSERT OR IGNORE INTO guild_settings (guild_id) VALUES (?)", (guild_id,))

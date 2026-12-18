@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import random
+import sqlite3
 import time
 from collections import deque
 from typing import TYPE_CHECKING
@@ -24,6 +25,7 @@ log = logging.getLogger(__name__)
 STREAM_CACHE_SECONDS = 30 * 60  # 유튜브 스트림 주소를 재사용하는 시간
 QUICK_FAIL_SECONDS = 3.0  # 이보다 빨리 끝나면 재생 실패로 본다
 MAX_CONSECUTIVE_FAILURES = 3
+FAILURE_BACKOFF_SECONDS = 10.0
 SESSION_POLL_SECONDS = 5.0  # 인증 중단 시 로컬 상태만 확인한다
 HISTORY_LIMIT = 50
 SESSION_LIMIT = 500  # '방금 들은 곡'으로 저장할 수 있는 최대 곡 수
@@ -73,6 +75,8 @@ class GuildPlayer:
         self._alone_task: asyncio.Task | None = None
         self._prefetch_task: asyncio.Task | None = None
         self._closed = False
+        self._auth_wait = False
+        self._prefetch_notice: Track | None = None
 
     # ------------------------------------------------------------ properties
 
@@ -93,6 +97,18 @@ class GuildPlayer:
     def start(self) -> None:
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._run(), name=f"player-{self.guild.id}")
+
+    def restore_queue(self, tracks: list[Track]) -> None:
+        """중단 당시의 현재 곡 1개와 대기 목록을 빈 플레이어에 한 번에 돌려놓는다."""
+        if self.current or self.queue or self._closed or not tracks:
+            raise SourceError("빈 플레이어에서만 중단된 대기열을 복구할 수 있습니다.")
+        if len(tracks) > self.bot.config.max_queue_size + 1:
+            raise SourceError("대기열 한도가 줄었습니다. 전체 목록을 유지합니다.")
+        self.bot.store.save_interrupted(self.guild.id, [])
+        self.queue.extend(tracks)
+        self._failures = 0
+        self._wake.set()
+        self._notify()
 
     def add(self, tracks: list[Track], *, front: bool = False) -> int:
         """대기열에 곡을 넣고 실제로 들어간 곡 수를 돌려준다."""
@@ -116,6 +132,7 @@ class GuildPlayer:
         if self.current is None:
             return False
         self._skip_requested = True
+        self._finish_auth_wait()
         self._wake.set()
         if self.is_playing:
             self.voice.stop()  # type: ignore[union-attr]
@@ -124,6 +141,7 @@ class GuildPlayer:
     def stop(self) -> None:
         """대기열을 비우고 재생을 멈춘다(음성 채널에는 남는다)."""
         self.queue.clear()
+        self._finish_auth_wait()
         self._stop_requested = True
         self._skip_requested = True
         self._wake.set()
@@ -370,7 +388,7 @@ class GuildPlayer:
                 info = await asyncio.to_thread(self.bot.youtube.fetch, track.playback_url, avoid)
                 track.extra["stream"] = (info, time.monotonic())
 
-            if info.title and not track.title:
+            if info.title and (not track.title or track.title == track.video_id):
                 track.title = info.title
                 track.artist = track.artist or info.uploader
             track.duration = track.duration or info.duration
@@ -409,15 +427,43 @@ class GuildPlayer:
             await self._resolve(track)
         except asyncio.CancelledError:
             raise
+        except SessionUnavailableError:
+            if (self.bot.config.youtube_recovery_seconds and not self._closed and self.is_playing
+                    and self.queue and self.queue[0] is track and self._prefetch_notice is not track):
+                self._prefetch_notice = track
+                log.warning("[%s] 다음 곡 준비 중 유튜브 인증 대기 감지", self.guild.name)
+                self.bot.dispatch("hq_track_error", self, track,
+                                  "다음 곡 준비 중 유튜브 인증 또는 요청 제한 문제가 감지됐습니다. "
+                                  "현재 곡은 계속 재생합니다.")
         except Exception as exc:  # 재생 차례가 오면 다시 시도하고 그때 알린다
             log.debug("[%s] 미리 받기 실패: %s — %s", self.guild.name, track.display, exc)
+
+    def _save_auth_wait(self) -> None:
+        if not self._auth_wait or self._closed or not self.current:
+            return
+        tracks = [self.current, *self.queue]
+        try:
+            saved = self.bot.store.save_interrupted(self.guild.id, tracks)
+            if saved != len(tracks):
+                log.warning("[%s] 인증 복구 목록에서 지원하지 않는 항목 %d개 제외", self.guild.name, len(tracks) - saved)
+        except (sqlite3.Error, TypeError, ValueError):
+            log.warning("[%s] 인증 복구 목록 저장 실패. 메모리에서 계속 대기합니다.", self.guild.name)
+
+    def _finish_auth_wait(self) -> None:
+        if self._auth_wait:
+            self._auth_wait = False
+            try:
+                self.bot.store.save_interrupted(self.guild.id, [])
+            except sqlite3.Error:
+                log.warning("[%s] 인증 복구 목록 정리 실패", self.guild.name)
 
     async def _wait_for_session(self) -> None:
         """재생을 건너뛰거나 로컬 쿠키가 교체될 때까지 네트워크 요청 없이 기다린다."""
         while not self._skip_requested and not self._closed:
             self._wake.clear()
             try:
-                await asyncio.wait_for(self._wake.wait(), timeout=SESSION_POLL_SECONDS)
+                interval = 1.0 if self._auth_wait else SESSION_POLL_SECONDS
+                await asyncio.wait_for(self._wake.wait(), timeout=interval)
             except asyncio.TimeoutError:
                 pass
             if self._skip_requested or self._closed or await asyncio.to_thread(self.bot.youtube.session_ready):
@@ -442,10 +488,16 @@ class GuildPlayer:
                 if self._skip_requested or self._closed:
                     return
                 if deadline is None:
-                    timeout = self.bot.config.idle_timeout
+                    recovery = self.bot.config.youtube_recovery_seconds
+                    timeout = recovery or self.bot.config.idle_timeout
+                    if recovery:
+                        self._auth_wait = True
+                        self._save_auth_wait()
                     deadline = asyncio.get_running_loop().time() + timeout
                     log.warning("[%s] 유튜브 로그인 복구 대기: %s", self.guild.name, exc)
                     message = f"{exc}\n최대 {timeout}초 동안 현재 곡과 대기열을 유지합니다."
+                    if recovery:
+                        message += "\n퇴장 후에는 서버 관리자가 /대기열복구 로 저장된 곡을 확인할 수 있습니다."
                     self.bot.dispatch("hq_track_error", self, track, message)
                 try:
                     async with asyncio.timeout_at(deadline):
@@ -453,9 +505,11 @@ class GuildPlayer:
                 except asyncio.TimeoutError:
                     raise exc from None  # 일반 곡 실패와 구분하여 재생 루프를 끝낸다
             except SourceError as exc:
+                self._finish_auth_wait()
                 await self._on_failure(track, str(exc))
                 return
             except Exception as exc:
+                self._finish_auth_wait()
                 log.exception("[%s] 곡 준비 중 오류: %s", self.guild.name, track.display)
                 await self._on_failure(track, f"곡을 준비하는 중 오류가 발생했습니다: {exc}")
                 return
@@ -466,6 +520,7 @@ class GuildPlayer:
             return
 
         self.current_info = info
+        self._prefetch_notice = None
         self.current_plan = plan
         loop = asyncio.get_running_loop()
 
@@ -485,7 +540,11 @@ class GuildPlayer:
             try:
                 source = self._make_source(info, plan, start_at)
                 self.voice.play(source, after=after)
+                if self._auth_wait:
+                    self._finish_auth_wait()
+                    log.info("[%s] 인증 대기 종료 후 재생 시작", self.guild.name)
             except Exception as exc:  # ffmpeg 를 못 찾았거나 연결이 끊긴 경우
+                self._finish_auth_wait()
                 await self._on_failure(track, f"재생을 시작하지 못했습니다: {exc}")
                 return
 
@@ -575,17 +634,23 @@ class GuildPlayer:
         track.extra.pop("retried", None)
         track.extra.pop("avoid_routes", None)
         log.warning("[%s] 재생 실패 (%d회 연속): %s — %s", self.guild.name, self._failures, track.display, message)
-        if self._failures >= MAX_CONSECUTIVE_FAILURES and self.queue:
-            dropped = len(self.queue)
-            self.queue.clear()
-            message += f"\n연속 {self._failures}곡 재생에 실패해 남은 대기열 {dropped}곡을 비웠습니다."
-        if self._failures == MAX_CONSECUTIVE_FAILURES and self.autoplay:
+        slow = self._failures >= MAX_CONSECUTIVE_FAILURES and bool(self.queue)
+        if slow:
+            message += f"\n대기열 {len(self.queue)}곡을 유지하고 {FAILURE_BACKOFF_SECONDS:g}초 뒤 다음 곡을 시도합니다."
+        elif self._failures >= MAX_CONSECUTIVE_FAILURES and self.autoplay:
             message += "\n자동 재생을 잠시 멈췄습니다. 곡을 직접 추가하면 다시 시도합니다."
-        self.bot.dispatch("hq_track_error", self, track, message)
+        if self._failures <= MAX_CONSECUTIVE_FAILURES or not self.queue or self._failures % 10 == 0:
+            self.bot.dispatch("hq_track_error", self, track, message)
         self._notify()
-        await asyncio.sleep(1)  # 실패가 이어질 때 빠르게 반복되지 않게 한다
+        if not self._skip_requested and not self._closed:
+            self._wake.clear()
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=FAILURE_BACKOFF_SECONDS if slow else 1.0)
+            except asyncio.TimeoutError:
+                pass
 
     def _notify(self) -> None:
+        self._save_auth_wait()
         self.bot.dispatch("hq_player_update", self)
 
 
@@ -672,6 +737,8 @@ class PlayerManager:
         player = self._players.pop(guild_id, None)
         if player is None:
             return
+        if reason == "manual":
+            player._finish_auth_wait()
         played = player.played_tracks()
         if played:
             self._last_session[guild_id] = played

@@ -85,6 +85,8 @@ class Config:
     web_host: str = "127.0.0.1"
     web_port: int = 8080
     youtube_session_guard: bool = False
+    youtube_recovery_seconds: int = 0
+    youtube_standard_auth: bool = False
 
     @property
     def cache_dir(self) -> Path:
@@ -145,6 +147,12 @@ class Config:
                 "YOUTUBE_ROUTE_ORDER 에는 proxy, warp, direct 만 쉼표로 구분해 넣을 수 있습니다."
             )
         guard = _bool("YOUTUBE_SESSION_GUARD", False)
+        standard_auth = _bool("YOUTUBE_STANDARD_AUTH", False)
+        if standard_auth and not guard:
+            raise RuntimeError("YOUTUBE_STANDARD_AUTH에는 YOUTUBE_SESSION_GUARD가 필요합니다.")
+        recovery = _int("YOUTUBE_RECOVERY_SECONDS", 0)
+        if recovery and (not guard or not 30 <= recovery <= 86400):
+            raise RuntimeError("YOUTUBE_RECOVERY_SECONDS는 보호 모드에서 30~86400초 또는 0(끔)입니다.")
         if guard:
             if not cookies or not _bool("YTMUSIC_PREMIUM", False):
                 raise RuntimeError("YOUTUBE_SESSION_GUARD에는 YTMUSIC_PREMIUM과 YTDLP_COOKIES_FILE이 필요합니다.")
@@ -174,6 +182,8 @@ class Config:
             warp_proxy=warp_proxy,
             route_order=order,
             youtube_session_guard=guard,
+            youtube_standard_auth=standard_auth,
+            youtube_recovery_seconds=recovery,
             route_cooldown=max(60, _int("ROUTE_COOLDOWN_SECONDS", 1800)),
             fallback_clients=fallback_clients,
             cache_max_mb=max(0, _int("CACHE_MAX_MB", 1024)),

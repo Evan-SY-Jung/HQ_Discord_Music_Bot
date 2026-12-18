@@ -250,7 +250,7 @@ def test_listed_format_without_file_does_not_count_as_download(guarded, monkeypa
     caplog.set_level(logging.INFO)
     yt = YouTube(guarded)
     monkeypatch.setattr(yt, "_run", lambda *a, **kw: {
-        "format_id": "774", "url": "https://example.invalid/no-file",
+        "id": "abc123def45", "format_id": "774", "url": "https://example.invalid/no-file",
         "requested_downloads": [{"filepath": "/nonexistent/path/774.webm"}],
     })
     assert yt.extract_stream(URL).format_id == "774"
@@ -286,3 +286,71 @@ def test_session_check_hides_broken_cookie_rows(guarded, monkeypatch, capfd):
     assert session_check.main() == 2
     out, err = capfd.readouterr()
     assert "file_error" in out and "private-value" not in out + err
+
+
+def respond(jar, restore, *, origin="https://music.youtube.com/"):
+    message = Message()
+    value = "synthetic-reissued; Max-Age=3600" if restore else "; Max-Age=0"
+    message["Set-Cookie"] = f"LOGIN_INFO={value}; Domain=.youtube.com; Path=/; Secure"
+    jar.extract_cookies(SimpleNamespace(info=lambda: message), Request(origin))
+
+
+@pytest.mark.parametrize("recovery,origin,ok", [
+    (0, "https://music.youtube.com/", False),
+    (2100, "https://music.youtube.com/", True),
+    (2100, "https://www.youtube.com/", True),
+    (2100, "https://other.youtube.com/", False),
+    (2100, "http://www.youtube.com/", False),
+])
+def test_only_recover_after_server_reissues_in_same_store(guarded, monkeypatch, caplog, recovery, origin, ok):
+    caplog.set_level(logging.INFO)
+    yt = YouTube(replace(guarded, youtube_recovery_seconds=recovery))
+    monkeypatch.setattr(yt, "_run", lambda *a, **kw: pytest.fail("unexpected network call"))
+    jar = yt.cookies.jar
+    respond(jar, False)
+    assert not yt.session_ready()
+    assert not yt.session_ready()
+    respond(jar, True, origin=origin)
+    assert yt.session_ready() is ok
+    assert "synthetic" not in caplog.text
+    assert ("응답에서 인증 항목 복원" in caplog.text) is ok
+
+
+def test_inflight_reissue_cannot_cancel_cooldown_or_loop(guarded):
+    yt = YouTube(replace(guarded, youtube_recovery_seconds=2100))
+    jar = yt.cookies.jar
+    respond(jar, False)
+    assert not yt.session_ready()
+    yt._cooldown_until = time.monotonic() + 100
+    respond(jar, True)
+    assert not yt.session_ready()
+    yt._cooldown_until = 0
+    assert yt.session_ready()
+    respond(jar, False)
+    assert not yt.session_ready()
+    respond(jar, True)
+    assert not yt.session_ready()  # 새 다운로드 성공 전에는 다시 자동 활성화하지 않는다.
+
+
+def test_warnings_stay_blocked_without_observed_response_loss(guarded):
+    yt = YouTube(replace(guarded, youtube_recovery_seconds=2100))
+    jar = yt.cookies.jar
+    yt._lost_login(jar)
+    respond(jar, True)
+    assert not yt.session_ready()
+
+
+def test_old_session_reissue_cannot_reactivate_new_one(guarded):
+    yt = YouTube(replace(guarded, youtube_recovery_seconds=2100))
+    old = yt.cookies.jar
+    respond(old, False)
+    assert not yt.session_ready()
+    path = Path(guarded.ytdlp_cookies_file)
+    tmp = path.with_suffix(".next")
+    tmp.write_text(SYNTHETIC)
+    tmp.replace(path)
+    assert yt.session_ready()
+    respond(yt.cookies.jar, False)
+    assert not yt.session_ready()
+    respond(old, True)
+    assert not yt.session_ready()

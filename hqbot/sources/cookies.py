@@ -17,6 +17,7 @@ import threading
 from functools import partial
 from http.cookiejar import Cookie
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from yt_dlp.cookies import LenientSimpleCookie, YoutubeDLCookieJar
 
@@ -43,6 +44,7 @@ class _SessionJar(YoutubeDLCookieJar):
     """응답 전후의 인증 상태 변화만 보관한다. 쿠키 값, 헤더, URL은 기록하지 않는다."""
 
     response_loss: tuple[str, str] | None = None
+    response_restores: int = 0
 
     def extract_cookies(self, response, request):
         with self._cookies_lock:
@@ -55,6 +57,13 @@ class _SessionJar(YoutubeDLCookieJar):
             after = {(c.domain, c.path, c.name): c for c in self if c.name in _LOGIN_NAMES}
             login, sid = _login_parts(self)
             if login and sid:
+                # 같은 저장소의 후속 HTTPS 응답 자체가 필요한 항목을 다시 제공한 경우만 센다.
+                if not signed_in and self.response_loss is not None:
+                    target = urlsplit(request.get_full_url())
+                    if target.scheme == "https" and target.hostname in {
+                        "youtube.com", "www.youtube.com", "music.youtube.com"
+                    }:
+                        self.response_restores += 1
                 self.response_loss = None
             elif signed_in:
                 self.response_loss = (

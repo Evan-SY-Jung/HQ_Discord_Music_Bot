@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlparse
 
 from ..config import Config
 from ..models import Track
-from . import SourceError
+from . import SessionUnavailableError, SourceError
 from .spotify import Spotify, is_short_link, parse_ref
 from .youtube import YouTube
 from .ytmusic import YouTubeMusic
@@ -99,7 +99,13 @@ class Resolver:
         if item.kind == "yt_video":
             # 제목을 알기 위해 지금 음원을 준비하고, 재생할 때 다시 받지 않도록 넣어 둔다.
             url = f"https://www.youtube.com/watch?v={item.value}"
-            info = await asyncio.to_thread(self._youtube.fetch, url)
+            try:
+                info = await asyncio.to_thread(self._youtube.fetch, url)
+            except SessionUnavailableError:
+                if not self._config.youtube_recovery_seconds:
+                    raise
+                # 로그인 대기 중에도 검증된 영상 ID만 대기열에 남긴다.
+                return Resolved([Track(title=item.value, video_id=item.value)])
             track = Track(
                 title=info.title or "제목 없음",
                 artist=info.uploader,

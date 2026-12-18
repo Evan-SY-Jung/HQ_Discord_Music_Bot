@@ -192,10 +192,12 @@ class PremiumYDL(DownloadingYDL):
 
     def process_ie_result(self, raw, download=True):
         args = (self.opts.get("extractor_args") or {}).get("youtube") or {}
-        if self.opts.get("format") == "774/141":
+        if self.opts.get("format") in (youtube_module.PREMIUM_FORMAT, youtube_module.PLAYBACK_FORMAT):
             self.calls.append("premium-request")
             assert args.get("player_client") == ["web_music"]
             if not PremiumYDL.account_is_premium or raw["id"] in PremiumYDL.no_premium_version:
+                if self.opts["format"] == youtube_module.PLAYBACK_FORMAT:
+                    return super().process_ie_result(raw, download)
                 # 실제 yt-dlp 도 처리 단계에서는 DownloadError 로 감싸지 않고 그대로 던진다.
                 raise yt_dlp.utils.ExtractorError(
                     f"[youtube] {raw['id']}: Requested format is not available. "
