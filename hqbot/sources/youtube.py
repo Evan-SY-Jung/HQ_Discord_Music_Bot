@@ -132,11 +132,13 @@ class YouTube:
             if not self.cookies_expired:
                 self.cookies_expired = True
                 now = time.monotonic()
+                loss = getattr(jar, "response_loss", None)
                 log.warning(
-                    "유튜브 인증 쿠키 확인 불가 session=%d reason=%s loaded_s=%d attempts=%d last_hq_s=%s",
-                    self._session, "response" if getattr(jar, "lost_during_response", False) else reason,
+                    "유튜브 인증 쿠키 확인 불가 session=%d reason=%s loaded_s=%d attempts=%d last_hq_s=%s%s",
+                    self._session, "response" if loss else reason,
                     now - self._loaded_at, self._attempts,
                     int(now - self._last_hq) if self._last_hq is not None else "none",
+                    f" LOGIN_INFO={loss[0]} SID={loss[1]}" if loss else "",
                 )
 
     def _ensure_login(self) -> None:

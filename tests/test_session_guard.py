@@ -66,6 +66,7 @@ def test_removal_in_response_suspends_without_retries_and_survives_restart(guard
             yt.fetch(URL)
     assert len(calls) == 1 and not yt.session_ready()
     assert "reason=response" in caplog.text and "synthetic" not in caplog.text
+    assert "LOGIN_INFO=removed SID=ok" in caplog.text
     restarted = YouTube(guarded)
     assert not restarted.session_ready()
     with pytest.raises(SessionUnavailableError):
@@ -74,6 +75,62 @@ def test_removal_in_response_suspends_without_retries_and_survives_restart(guard
     yt.cookies.path.write_text(SYNTHETIC)
     assert yt.session_ready() and yt._premium_ready
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(("header", "detail"), [
+    ("LOGIN_INFO=; Max-Age=0", "LOGIN_INFO=removed SID=ok"),
+    ("LOGIN_INFO=; Expires=Thu, 01 Jan 1970 00:00:00 GMT", "LOGIN_INFO=removed SID=ok"),
+    ("LOGIN_INFO=; Max-Age=600", "LOGIN_INFO=empty SID=ok"),
+    ("SAPISID=; Max-Age=0", "LOGIN_INFO=ok SID=removed"),
+])
+def test_response_diagnostics_distinguish_deletion_and_empty_value(guarded, caplog, header, detail):
+    yt = YouTube(guarded)
+    msg = Message()
+    msg["Set-Cookie"] = header + "; Domain=.youtube.com; Path=/; Secure"
+    msg["Set-Cookie"] = "VISITOR=test-private; Domain=.youtube.com; Path=/"
+    yt.cookies.jar.extract_cookies(SimpleNamespace(info=lambda: msg), Request(URL + "&secret=test-private"))
+    assert not yt.session_ready()
+    assert "reason=response" in caplog.text and detail in caplog.text
+    assert not any(key in caplog.text for key in ("test-private", "synthetic", "Set-Cookie", URL))
+
+
+def test_response_diagnostics_capture_expiry_before_cookiejar_cleanup(guarded, caplog, monkeypatch):
+    clock = [1_900_000_000]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    Path(guarded.ytdlp_cookies_file).write_text(
+        HEADER + login_cookie("LOGIN_INFO", expires=str(clock[0] + 1)) + login_cookie("SAPISID")
+    )
+    yt = YouTube(guarded)
+
+    def info():
+        clock[0] += 2
+        return Message()  # 쿠키를 바꾸지 않는 응답
+
+    yt.cookies.jar.extract_cookies(SimpleNamespace(info=info), Request(URL))
+    assert not yt.session_ready()
+    assert "reason=response" in caplog.text and "LOGIN_INFO=expired SID=ok" in caplog.text
+
+
+def test_recovery_clears_response_diagnostics_before_a_later_warning(guarded, caplog):
+    yt = YouTube(guarded)
+    jar = yt.cookies.jar
+    for value in ("; Max-Age=0", "synthetic-new; Max-Age=1200"):
+        msg = Message()
+        msg["Set-Cookie"] = f"LOGIN_INFO={value}; Domain=.youtube.com; Secure; Path=/"
+        jar.extract_cookies(SimpleNamespace(info=lambda: msg), Request(URL))
+    assert yt.session_ready()
+    yt._lost_login(jar)
+    assert "reason=warning" in caplog.text and "reason=response" not in caplog.text
+
+
+def test_rotating_login_and_losing_only_one_sid_keeps_session(guarded):
+    Path(guarded.ytdlp_cookies_file).write_text(SYNTHETIC + login_cookie("__Secure-3PAPISID"))
+    yt = YouTube(guarded)
+    msg = Message()
+    msg["Set-Cookie"] = "LOGIN_INFO=synthetic-new; Domain=.youtube.com; Path=/; Secure"
+    msg["Set-Cookie"] = "SAPISID=; Domain=.youtube.com; Path=/; Max-Age=0"
+    yt.cookies.jar.extract_cookies(SimpleNamespace(info=lambda: msg), Request(URL))
+    assert yt.session_ready() and yt.cookies.jar.response_loss is None
 
 
 @pytest.mark.parametrize("reason", ["Sign in to confirm you’re not a bot", "HTTP Error 429: Too Many Requests"])

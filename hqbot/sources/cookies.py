@@ -15,18 +15,21 @@ import re
 import tempfile
 import threading
 from functools import partial
+from http.cookiejar import Cookie
 from pathlib import Path
 
 from yt_dlp.cookies import LenientSimpleCookie, YoutubeDLCookieJar
 
 log = logging.getLogger(__name__)
+_YOUTUBE_URL = "https://www.youtube.com"
 _SID_NAMES = ("SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID")
+_LOGIN_NAMES = frozenset(("LOGIN_INFO", *_SID_NAMES))
 
 
 def _login_parts(jar: YoutubeDLCookieJar) -> tuple[bool, bool]:
     # yt-dlp의 _has_auth_cookies에 필요한 두 종류의 항목을 확인한다.
     # 값이 빈 항목도 거부한다. 서버가 실제로 세션을 인정하는지는 알 수 없다.
-    cookies = LenientSimpleCookie(jar.get_cookie_header("https://www.youtube.com"))
+    cookies = LenientSimpleCookie(jar.get_cookie_header(_YOUTUBE_URL))
     login = bool("LOGIN_INFO" in cookies and cookies["LOGIN_INFO"].value)
     sid = any(name in cookies and cookies[name].value for name in _SID_NAMES)
     return login, sid
@@ -37,16 +40,49 @@ def _has_login(jar: YoutubeDLCookieJar) -> bool:
 
 
 class _SessionJar(YoutubeDLCookieJar):
-    """응답의 쿠키 처리 전후에 인증 표시가 사라졌는지만 기록한다."""
+    """응답 전후의 인증 상태 변화만 보관한다. 쿠키 값, 헤더, URL은 기록하지 않는다."""
 
-    lost_during_response = False
+    response_loss: tuple[str, str] | None = None
 
     def extract_cookies(self, response, request):
         with self._cookies_lock:
-            before = _has_login(self)
+            signed_in = _has_login(self)
+            before = self.get_cookies_for_url(_YOUTUBE_URL) if signed_in else []
             super().extract_cookies(response, request)
-            if before and not _has_login(self):
-                self.lost_during_response = True
+            if not signed_in and self.response_loss is None:
+                return
+            # get_cookie_header()가 만료 항목을 청소하기 전에 응답 처리 직후의 상태를 본다.
+            after = {(c.domain, c.path, c.name): c for c in self if c.name in _LOGIN_NAMES}
+            login, sid = _login_parts(self)
+            if login and sid:
+                self.response_loss = None
+            elif signed_in:
+                self.response_loss = (
+                    "ok" if login else _loss_type(("LOGIN_INFO",), before, after),
+                    "ok" if sid else _loss_type(_SID_NAMES, before, after),
+                )
+
+
+def _loss_type(
+    names: tuple[str, ...], before: list[Cookie], after: dict[tuple[str, str, str], Cookie]
+) -> str:
+    """이전에 전송할 수 있었던 항목을 도메인·경로·이름으로 대조한다."""
+    changes = set()
+    for old in before:
+        if old.name not in names or not old.value:
+            continue
+        item = after.get((old.domain, old.path, old.name))
+        if item is None:
+            changes.add("removed")
+        elif item.is_expired():
+            changes.add("expired")
+        elif not item.value:
+            changes.add("empty")
+        else:
+            changes.add("unusable")
+    if not changes:
+        return "unknown"
+    return changes.pop() if len(changes) == 1 else "mixed"
 
 
 def _read_jar(path: Path) -> YoutubeDLCookieJar:
