@@ -84,6 +84,7 @@ class Config:
     discord_client_secret: str | None = None
     web_host: str = "127.0.0.1"
     web_port: int = 8080
+    youtube_session_guard: bool = False
 
     @property
     def cache_dir(self) -> Path:
@@ -143,6 +144,13 @@ class Config:
             raise RuntimeError(
                 "YOUTUBE_ROUTE_ORDER 에는 proxy, warp, direct 만 쉼표로 구분해 넣을 수 있습니다."
             )
+        guard = _bool("YOUTUBE_SESSION_GUARD", False)
+        if guard:
+            if not cookies or not _bool("YTMUSIC_PREMIUM", False):
+                raise RuntimeError("YOUTUBE_SESSION_GUARD에는 YTMUSIC_PREMIUM과 YTDLP_COOKIES_FILE이 필요합니다.")
+            if len(order) != 1 or not {"proxy": proxy, "warp": warp_proxy, "direct": True}[order[0]]:
+                raise RuntimeError("YOUTUBE_ROUTE_ORDER에 실제로 설정된 경로 하나만 지정하세요.")
+            fallback_clients = ()
 
         dev_guild = _str("DEV_GUILD_ID")
         dashboard_url = _dashboard_url()
@@ -165,6 +173,7 @@ class Config:
             ytdlp_proxy=proxy,
             warp_proxy=warp_proxy,
             route_order=order,
+            youtube_session_guard=guard,
             route_cooldown=max(60, _int("ROUTE_COOLDOWN_SECONDS", 1800)),
             fallback_clients=fallback_clients,
             cache_max_mb=max(0, _int("CACHE_MAX_MB", 1024)),

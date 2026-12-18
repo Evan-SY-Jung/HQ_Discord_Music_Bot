@@ -10,7 +10,7 @@ import pytest
 import hqbot.player as player_module
 from hqbot.models import LoopMode, StreamInfo, Track
 from hqbot.player import GuildPlayer, PlayerManager
-from hqbot.sources import SourceError
+from hqbot.sources import SessionUnavailableError, SourceError
 from hqbot.sources.routes import Route, RouteBook
 from hqbot.store import Store
 
@@ -246,6 +246,90 @@ async def test_failed_tracks_are_reported_and_skipped(env):
     errors = [e for e in env.events if e[0] == "hq_track_error"]
     assert len(errors) == 1 and errors[0][2].title == "곡2"
     await player.close()
+
+
+class BlockedYouTube(FakeYouTube):
+    def __init__(self):
+        super().__init__()
+        self.blocked = True
+        self.rejections = 0
+        self.checks = 0
+
+    def fetch(self, address, avoid=()):
+        if self.blocked and address == song(1).playback_url:
+            self.rejections += 1
+            raise SessionUnavailableError("로그인 확인 필요")
+        return super().fetch(address, avoid)
+
+    def session_ready(self):
+        self.checks += 1
+        return not self.blocked
+
+
+async def wait_for_login_notice(env):
+    async with asyncio.timeout(2):
+        while not any(e[0] == "hq_track_error" for e in env.events):
+            await asyncio.sleep(0.005)
+
+
+async def test_session_wait_keeps_order_and_resumes_only_after_recovery(env, monkeypatch):
+    monkeypatch.setattr(player_module, "SESSION_POLL_SECONDS", 0.01)
+    env.bot.youtube = yt = BlockedYouTube()
+    player = make_player(env)
+    tracks = [song(1), song(2)]
+    player.add(tracks)
+    player.start()
+    await wait_for_login_notice(env)
+    player.add([song(3)])
+    async with asyncio.timeout(2):
+        while yt.checks < 2:
+            await asyncio.sleep(0.005)
+    assert yt.rejections == 1 and player._failures == 0
+    assert player.current is tracks[0] and [t.title for t in player.queue] == ["곡2", "곡3"]
+    assert player.voice.played == []
+    yt.blocked = False
+    await settle(player, 3)
+    assert player.voice.played == [url(1), url(2), url(3)]
+    assert len([e for e in env.events if e[0] == "hq_track_error"]) == 1
+    await player.close()
+
+
+@pytest.mark.parametrize("control", ["skip", "stop"])
+async def test_session_wait_honours_controls_immediately(env, control):
+    env.bot.youtube = BlockedYouTube()
+    player = make_player(env)
+    player.add([song(1), song(2)])
+    player.start()
+    await wait_for_login_notice(env)
+    if control == "skip":
+        assert player.skip()
+        await settle(player, 1, timeout=1)
+        assert player.voice.played == [url(2)]
+    else:
+        player.stop()
+        async with asyncio.timeout(1):
+            while player.current:
+                await asyncio.sleep(0.005)
+        assert not player.queue and player.voice.played == []
+    await player.close()
+
+
+async def test_session_timeout_disconnects_without_draining_queue_or_autoplay(env, config):
+    object.__setattr__(config, "idle_timeout", 0.08)
+    env.bot.youtube = yt = BlockedYouTube()
+    player = make_player(env)
+    player.set_autoplay(True)
+    player._last_played = song(5)
+    env.bot.ytmusic.radio_tracks = [song(7)]
+    player.add([song(1), song(2)])
+    voice = player.voice
+    player.start()
+    async with asyncio.timeout(2):
+        while player.voice:
+            await asyncio.sleep(0.005)
+    assert not voice.played and yt.rejections == 1 and not yt.calls
+    assert len([e for e in env.events if e[0] == "hq_track_error"]) == 1
+    assert any(e[0] == "hq_player_closed" and e[2] == "idle" for e in env.events)
 
 
 async def test_repeated_failures_clear_the_queue_instead_of_spamming(env):

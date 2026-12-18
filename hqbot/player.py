@@ -14,7 +14,7 @@ import discord
 
 from .models import LoopMode, StreamInfo, Track
 from .quality import PlaybackPlan, ffmpeg_kwargs, plan_playback
-from .sources import SourceError
+from .sources import SessionUnavailableError, SourceError
 
 if TYPE_CHECKING:
     from .bot import HQBot
@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 STREAM_CACHE_SECONDS = 30 * 60  # 유튜브 스트림 주소를 재사용하는 시간
 QUICK_FAIL_SECONDS = 3.0  # 이보다 빨리 끝나면 재생 실패로 본다
 MAX_CONSECUTIVE_FAILURES = 3
+SESSION_POLL_SECONDS = 5.0  # 인증 중단 시 로컬 상태만 확인한다
 HISTORY_LIMIT = 50
 SESSION_LIMIT = 500  # '방금 들은 곡'으로 저장할 수 있는 최대 곡 수
 VOICE_CONNECT_TIMEOUT = 30.0
@@ -115,6 +116,7 @@ class GuildPlayer:
         if self.current is None:
             return False
         self._skip_requested = True
+        self._wake.set()
         if self.is_playing:
             self.voice.stop()  # type: ignore[union-attr]
         return True
@@ -124,6 +126,7 @@ class GuildPlayer:
         self.queue.clear()
         self._stop_requested = True
         self._skip_requested = True
+        self._wake.set()
         if self.is_playing:
             self.voice.stop()  # type: ignore[union-attr]
         self._notify()
@@ -289,6 +292,9 @@ class GuildPlayer:
                     self.bot.players.schedule_destroy(self.guild.id, reason="idle")
                     return
                 await self._play(track)
+        except SessionUnavailableError:
+            log.info("[%s] 유튜브 로그인 복구 대기 시간이 지나 나갑니다", self.guild.name)
+            self.bot.players.schedule_destroy(self.guild.id, reason="idle")
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -406,6 +412,17 @@ class GuildPlayer:
         except Exception as exc:  # 재생 차례가 오면 다시 시도하고 그때 알린다
             log.debug("[%s] 미리 받기 실패: %s — %s", self.guild.name, track.display, exc)
 
+    async def _wait_for_session(self) -> None:
+        """재생을 건너뛰거나 로컬 쿠키가 교체될 때까지 네트워크 요청 없이 기다린다."""
+        while not self._skip_requested and not self._closed:
+            self._wake.clear()
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=SESSION_POLL_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+            if self._skip_requested or self._closed or await asyncio.to_thread(self.bot.youtube.session_ready):
+                return
+
     async def _play(self, track: Track) -> None:
         self.current = track
         self.current_plan = None
@@ -416,14 +433,33 @@ class GuildPlayer:
         self._seek_to = None
         self._notify()
 
-        try:
-            info, plan = await self._prepare(track)
-        except SourceError as exc:
-            await self._on_failure(track, str(exc))
-            return
-        except Exception as exc:
-            log.exception("[%s] 곡 준비 중 오류: %s", self.guild.name, track.display)
-            await self._on_failure(track, f"곡을 준비하는 중 오류가 발생했습니다: {exc}")
+        deadline = None
+        while not self._skip_requested and not self._closed:
+            try:
+                info, plan = await self._prepare(track)
+                break
+            except SessionUnavailableError as exc:
+                if self._skip_requested or self._closed:
+                    return
+                if deadline is None:
+                    timeout = self.bot.config.idle_timeout
+                    deadline = asyncio.get_running_loop().time() + timeout
+                    log.warning("[%s] 유튜브 로그인 복구 대기: %s", self.guild.name, exc)
+                    message = f"{exc}\n최대 {timeout}초 동안 현재 곡과 대기열을 유지합니다."
+                    self.bot.dispatch("hq_track_error", self, track, message)
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await self._wait_for_session()
+                except asyncio.TimeoutError:
+                    raise exc from None  # 일반 곡 실패와 구분하여 재생 루프를 끝낸다
+            except SourceError as exc:
+                await self._on_failure(track, str(exc))
+                return
+            except Exception as exc:
+                log.exception("[%s] 곡 준비 중 오류: %s", self.guild.name, track.display)
+                await self._on_failure(track, f"곡을 준비하는 중 오류가 발생했습니다: {exc}")
+                return
+        else:
             return
 
         if self._skip_requested or self.voice is None or not self.voice.is_connected():

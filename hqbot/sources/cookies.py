@@ -1,27 +1,102 @@
-"""yt-dlp 요청들이 함께 쓰는 쿠키 저장소.
+"""같은 로그인 세션의 yt-dlp 요청끼리만 쿠키 저장소를 공유한다.
 
-유튜브는 로그인 쿠키를 쓰는 도중에도 새 값으로 바꿔 보낸다(세션 회전). yt-dlp 는 실행이 끝날 때
-바뀐 쿠키를 파일에 다시 쓰는데, 다음 곡 미리 받기·현재 곡·프리미엄 확인처럼 여러 실행이 동시에
-돌면 각자 시작할 때 읽은 쿠키를 끝날 때 덮어쓴다. 그러면 먼저 시작한 실행이 오래된 쿠키로
-최신 쿠키를 덮을 수 있고, 유튜브는 회전이 어긋난 세션을 무효로 만든다.
-
-그래서 쿠키를 메모리의 저장소 하나에 두고 모든 실행이 그것을 같이 쓰게 한다. 파일에는 이
-저장소만, 한 번에 하나씩, 통째로 바꿔 쓴다(쓰다 끊겨도 반쪽 파일이 남지 않게).
-파일이 밖에서 바뀌면(새 쿠키로 교체) 다음 요청 전에 다시 읽으므로 재시작하지 않아도 된다.
+외부에서 쿠키 파일을 교체하면 새 저장소를 만든다. 진행 중이던 요청이 늦게
+끝나더라도 이전 세션의 응답이 새 세션의 쿠키를 덮어쓰거나 지울 수 없다.
 """
 
 from __future__ import annotations
 
 import copy
+import io
 import logging
+import math
 import os
+import re
 import tempfile
 import threading
+from functools import partial
 from pathlib import Path
 
-from yt_dlp.cookies import YoutubeDLCookieJar
+from yt_dlp.cookies import LenientSimpleCookie, YoutubeDLCookieJar
 
 log = logging.getLogger(__name__)
+_SID_NAMES = ("SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID")
+
+
+def _login_parts(jar: YoutubeDLCookieJar) -> tuple[bool, bool]:
+    # yt-dlp의 _has_auth_cookies에 필요한 두 종류의 항목을 확인한다.
+    # 값이 빈 항목도 거부한다. 서버가 실제로 세션을 인정하는지는 알 수 없다.
+    cookies = LenientSimpleCookie(jar.get_cookie_header("https://www.youtube.com"))
+    login = bool("LOGIN_INFO" in cookies and cookies["LOGIN_INFO"].value)
+    sid = any(name in cookies and cookies[name].value for name in _SID_NAMES)
+    return login, sid
+
+
+def _has_login(jar: YoutubeDLCookieJar) -> bool:
+    return all(_login_parts(jar))
+
+
+class _SessionJar(YoutubeDLCookieJar):
+    """응답의 쿠키 처리 전후에 인증 표시가 사라졌는지만 기록한다."""
+
+    lost_during_response = False
+
+    def extract_cookies(self, response, request):
+        with self._cookies_lock:
+            before = _has_login(self)
+            super().extract_cookies(response, request)
+            if before and not _has_login(self):
+                self.lost_during_response = True
+
+
+def _read_jar(path: Path) -> YoutubeDLCookieJar:
+    # yt-dlp는 잘못된 행을 통째로 stderr에 출력한 뒤 건너뛴다. 같은 스냅샷을
+    # 먼저 검증해 민감한 행이 출력되거나 일부만 읽은 파일이 채택되지 않게 한다.
+    data = io.StringIO(path.read_text(encoding="utf-8-sig"))
+    for number, raw in enumerate(data, start=1):
+        line = raw.removeprefix("#HttpOnly_")
+        if line.startswith("#") or not line.strip():
+            continue
+        fields = line.rstrip("\n").split("\t")
+        if len(fields) != 7:
+            raise OSError(f"쿠키 파일 {number}행의 필드 수가 올바르지 않습니다.")
+        domain, subdomains, _, secure, expires, _, _ = fields
+        if not domain or subdomains != ("TRUE" if domain.startswith(".") else "FALSE"):
+            raise OSError(f"쿠키 파일 {number}행의 도메인이 올바르지 않습니다.")
+        valid_expiry = not expires or (
+            re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", expires) and math.isfinite(float(expires))
+        )
+        if secure not in ("TRUE", "FALSE") or not valid_expiry:
+            raise OSError(f"쿠키 파일 {number}행의 형식이 올바르지 않습니다.")
+    jar = _SessionJar(str(path))
+    data.seek(0)
+    try:
+        jar.load(data)
+    except (OSError, ValueError, OverflowError):
+        raise OSError("쿠키 파일의 형식이 올바르지 않습니다.") from None
+    return jar
+
+
+def check_login_file(path: str | os.PathLike[str]) -> tuple[str, str]:
+    """파일을 수정하거나 외부 요청을 하지 않고 로그인 항목별 상태만 반환한다."""
+    jar = _read_jar(Path(path))
+    # 헤더를 만들면 메모리에서 만료된 항목이 제거될 수 있어 그 전에 기록한다.
+    stored = tuple(jar)
+    login, sid = _login_parts(jar)
+
+    def status(names: tuple[str, ...], usable: bool) -> str:
+        if usable:
+            return "ok"
+        items = [c for c in stored if c.name in names]
+        if not items:
+            return "missing"
+        if all(c.is_expired() for c in items):
+            return "expired"
+        if not any(c.value for c in items):
+            return "empty"
+        return "unusable"  # 도메인, 경로 등 현재 요청에 쓸 수 없는 항목
+
+    return status(("LOGIN_INFO",), login), status(_SID_NAMES, sid)
 
 
 class CookieStore:
@@ -44,23 +119,29 @@ class CookieStore:
     def _file_stamp(self) -> tuple[int, int, int] | None:
         try:
             stat = self.path.stat()
-        except OSError:
+        except FileNotFoundError:
             return None
         return stat.st_ino, stat.st_mtime_ns, stat.st_size
 
     def _load(self) -> None:
         # 교체 도중의 빈 파일이나 잘못된 형식 때문에 기존 저장소가 비지 않게 한다.
         stamp = self._file_stamp()
-        incoming = YoutubeDLCookieJar(str(self.path))
-        if stamp is not None:
-            incoming.load()
+        if stamp is None:
+            if self._stamp is not None:
+                raise OSError("쿠키 파일이 사라졌습니다.")
+            return
+        incoming = _read_jar(self.path)
         if stamp != self._file_stamp():
             raise OSError("읽는 중 쿠키 파일이 바뀌었습니다.")
-        with self.jar._cookies_lock:  # noqa: SLF001 — http.cookiejar 의 잠금을 같이 쓴다
-            self.jar.clear()
-            for cookie in incoming:
-                self.jar.set_cookie(cookie)
+        if (self.jar and not incoming) or (_has_login(self.jar) and not _has_login(incoming)):
+            raise OSError("교체할 파일의 쿠키가 비었거나 로그인 정보가 불완전합니다.")
+        self.jar = incoming
         self._stamp = stamp
+
+    def has_login(self) -> bool:
+        """현재 쿠키 중 YouTube 로그인에 필요한 항목을 보낼 수 있는지 확인한다."""
+        with self._lock:
+            return _has_login(self.jar)
 
     def refresh(self) -> bool:
         """파일이 밖에서 바뀌었으면 다시 읽는다. 다시 읽었으면 True."""
@@ -73,19 +154,21 @@ class CookieStore:
         log.info("쿠키 파일이 바뀌어 새로 읽었습니다: %s", self.path)
         return True
 
-    def save(self) -> None:
+    def save(self, bound_jar: YoutubeDLCookieJar | None = None) -> None:
         """지금 쿠키를 파일에 쓴다. yt-dlp 실행이 끝날 때마다 불린다."""
         if not self._persist:
             return
         with self._lock:
-            if self._file_stamp() != self._stamp:
-                # 그사이 누군가 파일을 새 쿠키로 바꿨다: 덮어쓰지 않고 그쪽을 따른다.
-                try:
+            if bound_jar is not None and bound_jar is not self.jar:
+                return  # 파일 교체 전의 요청이 뒤늦게 끝났다.
+            try:
+                if self._file_stamp() != self._stamp:
+                    # 외부에서 교체한 파일을 덮어쓰지 않는다.
                     self._load()
-                except (OSError, UnicodeError):
-                    # 진행 중이던 요청을 실패시키거나 교체 중인 파일을 덮지 않는다.
+                    self._reloaded_during_save = True
                     return
-                self._reloaded_during_save = True
+            except (OSError, UnicodeError):
+                # 진행 중이던 요청을 실패시키거나 교체 중인 파일을 덮지 않는다.
                 return
             temp: Path | None = None
             try:
@@ -101,6 +184,8 @@ class CookieStore:
                 ) as stream:
                     temp = Path(stream.name)
                     snapshot.save(stream)
+                    stream.flush()
+                    written = os.fstat(stream.fileno())
                 if self._file_stamp() != self._stamp:
                     # 저장 중에 운영자가 교체한 파일은 다음 요청 직전에 읽는다.
                     return
@@ -118,15 +203,19 @@ class CookieStore:
                     except OSError:
                         log.warning("임시 쿠키 파일을 정리하지 못했습니다: %s", temp)
             self._save_failed = False
-            self._stamp = self._file_stamp()
+            # 교체 직후 다른 파일이 들어온 경우에도 다음 refresh에서 감지한다.
+            self._stamp = written.st_ino, written.st_mtime_ns, written.st_size
 
     # ---------------------------------------------------------------- yt-dlp
 
-    def attach(self, ydl: object) -> None:
+    def attach(self, ydl: object) -> YoutubeDLCookieJar:
         """yt-dlp 실행이 자기 쿠키를 파일에서 따로 읽는 대신 이 저장소를 쓰게 한다.
 
         yt-dlp 는 쿠키를 처음 쓸 때 파일에서 읽으므로(cached_property) 만든 직후에 바꿔 끼우면 되고,
         끝날 때의 저장도 이 저장소의 저장으로 바꾼다.
         """
-        ydl.__dict__["cookiejar"] = self.jar
-        ydl.save_cookies = self.save  # type: ignore[attr-defined]
+        with self._lock:
+            jar = self.jar
+            ydl.__dict__["cookiejar"] = jar
+            ydl.save_cookies = partial(self.save, jar)  # type: ignore[attr-defined]
+            return jar

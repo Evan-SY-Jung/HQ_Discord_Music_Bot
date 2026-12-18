@@ -4,8 +4,13 @@ import http.cookiejar
 import os
 import stat
 import time
+from email.message import Message
+from types import SimpleNamespace
+from urllib.request import Request
 
+import pytest
 import yt_dlp
+from yt_dlp.extractor.youtube import YoutubeIE
 
 from hqbot.sources import youtube as youtube_module
 from hqbot.sources.cookies import CookieStore
@@ -33,6 +38,10 @@ def value_in(path) -> str:
 
 def write_cookies(path, value: str) -> None:
     path.write_text(HEADER + cookie_line(value))
+
+
+def login_cookie(name: str, *, domain=".youtube.com", expires="0") -> str:
+    return f"{domain}\tTRUE\t/\tTRUE\t{expires}\t{name}\tsynthetic-{name}\n"
 
 
 def session(path, store=None):
@@ -85,6 +94,111 @@ def test_replaced_file_is_read_again_instead_of_overwritten(tmp_path):
     assert {c.value for c in store.jar} == {"fresh-export-from-incognito"}
     assert store.refresh()  # 저장 중에 바뀌어도 상위 코드에서 만료 표시를 해제해야 한다
     assert not store.refresh()
+
+
+def test_late_response_cannot_clear_login_or_rewrite_replaced_file(tmp_path):
+    path = tmp_path / "cookies.txt"
+    login = login_cookie("LOGIN_INFO") + login_cookie("SAPISID")
+    path.write_text(HEADER + login + cookie_line("old"))
+    store = CookieStore(path)
+    with yt_dlp.YoutubeDL({"cookiefile": str(path), "quiet": True}) as old:
+        assert store.attach(old) is old.cookiejar is store.jar
+        replacement = tmp_path / "new.txt"
+        replacement.write_text(HEADER + login + cookie_line("new"))
+        replacement.replace(path)
+        assert store.refresh()
+        assert store.jar is not old.cookiejar
+        new_inode = path.stat().st_ino
+        # 교체 전 요청에 대한 삭제 응답을 쿠키 저장소에 전달한다.
+        headers = Message()
+        headers["Set-Cookie"] = "LOGIN_INFO=; Domain=.youtube.com; Path=/; Secure; Max-Age=0"
+        old.cookiejar.extract_cookies(
+            SimpleNamespace(info=lambda: headers), Request("https://www.youtube.com/")
+        )
+        assert not YoutubeIE(old).is_authenticated
+        assert store.has_login()
+    assert path.stat().st_ino == new_inode
+    assert value_in(path) == "new"
+    assert CookieStore(path).has_login()
+
+
+@pytest.mark.parametrize("sid", ["SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"])
+def test_login_matches_yt_dlp_for_usable_session_cookies(tmp_path, sid):
+    path = tmp_path / "cookies.txt"
+    path.write_text(HEADER + "#HttpOnly_" + login_cookie("LOGIN_INFO") + login_cookie(sid))
+    store = CookieStore(path)
+    with session(path, store) as running:
+        assert store.has_login() is YoutubeIE(running).is_authenticated is True
+    assert CookieStore(path).has_login()
+
+
+@pytest.mark.parametrize("rows", [
+    login_cookie("LOGIN_INFO"),
+    login_cookie("SAPISID"),
+    login_cookie("LOGIN_INFO", expires="10") + login_cookie("SAPISID"),
+    login_cookie("LOGIN_INFO") + login_cookie("SAPISID", domain=".music.youtube.com"),
+])
+def test_missing_or_inapplicable_login_cookies(tmp_path, rows):
+    path = tmp_path / "cookies.txt"
+    path.write_text(HEADER + rows)
+    store = CookieStore(path)
+    with session(path, store) as running:
+        assert store.has_login() is YoutubeIE(running).is_authenticated is False
+
+
+@pytest.mark.parametrize("partial", [
+    HEADER,
+    HEADER + login_cookie("SAPISID"),
+    HEADER + "malformed\tprivate-value\n",
+    HEADER + cookie_line("private-value").replace("2000000000", "bad"),
+    HEADER + "#HttpOnly_" + cookie_line("private-value").replace(".youtube.com", "youtube.com"),
+])
+def test_incomplete_replacement_is_rejected_without_printing_values(tmp_path, capfd, caplog, partial):
+    path = tmp_path / "cookies.txt"
+    path.write_text(HEADER + login_cookie("LOGIN_INFO") + login_cookie("SAPISID"))
+    store = CookieStore(path)
+    old = store.jar
+    path.write_text(partial)
+    with pytest.raises(OSError) as error:
+        store.refresh()
+    store.save()
+    assert store.jar is old and store.has_login()
+    assert path.read_text() == partial
+    out, err = capfd.readouterr()
+    assert "private-value" not in out + err + caplog.text + str(error.value)
+
+
+def test_missing_replacement_does_not_recreate_or_clear_cookies(tmp_path):
+    path = tmp_path / "cookies.txt"
+    write_cookies(path, "old")
+    store = CookieStore(path)
+    path.unlink()
+    with pytest.raises(OSError):
+        store.refresh()
+    store.save()
+    assert not path.exists()
+    assert {cookie.value for cookie in store.jar} == {"old"}
+    write_cookies(path, "new")
+    assert store.refresh()
+    assert {cookie.value for cookie in store.jar} == {"new"}
+
+
+def test_external_replacement_immediately_after_save_is_observed(tmp_path, monkeypatch):
+    path = tmp_path / "cookies.txt"
+    write_cookies(path, "old")
+    store = CookieStore(path)
+    new = tmp_path / "new.txt"
+    write_cookies(new, "new")
+    replace = os.replace
+
+    def replace_twice(source, dest):
+        replace(source, dest)
+        replace(new, dest)
+
+    monkeypatch.setattr(os, "replace", replace_twice)
+    store.save()
+    assert store.refresh()
+    assert {cookie.value for cookie in store.jar} == {"new"}
 
 
 def test_saving_preserves_session_cookies_for_the_next_request(tmp_path):
