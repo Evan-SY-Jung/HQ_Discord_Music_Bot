@@ -106,7 +106,7 @@ svg { flex: none; }
 
 .side-head { display: flex; align-items: center; gap: 10px; min-height: 40px; }
 .brand { display: flex; align-items: center; border-radius: 8px; }
-.logo { height: 30px; width: auto; }
+.logo { height: 40px; width: auto; } /* 글자 선이 가늘어서 이보다 작으면 선이 뭉개진다 */
 .side-head .icon-btn, .topline .icon-btn { width: 40px; height: 40px; border-radius: 50%; color: var(--text); }
 
 .icon-btn {
@@ -358,7 +358,7 @@ textarea.input { height: auto; padding: 12px 14px; resize: none; line-height: 1.
   margin: auto; width: min(360px, 100%); padding: 24px 0;
   display: flex; flex-direction: column; align-items: center; text-align: center; gap: 14px;
 }
-.gate-logo { height: 56px; width: auto; margin-bottom: 26px; }
+.gate-logo { height: 64px; width: auto; margin-bottom: 26px; }
 .gate h1 { font-size: 26px; font-weight: 800; letter-spacing: -0.035em; line-height: 1.3; }
 .gate p { color: var(--muted); line-height: 1.6; overflow-wrap: anywhere; }
 .gate .btn { flex: none; width: 100%; margin-top: 10px; }

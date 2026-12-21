@@ -228,7 +228,7 @@ function brand() {
   return el(
     "a",
     { class: "brand", href: "/", "aria-label": "muzip 홈" },
-    el("img", { class: "logo", src: "/static/logo.svg", alt: "muzip", width: 99, height: 30 }),
+    el("img", { class: "logo", src: "/static/logo.svg", alt: "muzip", width: 132, height: 40 }),
   );
 }
 
@@ -382,7 +382,7 @@ function gate(...children) {
   return el(
     "section",
     { class: "gate" },
-    el("img", { class: "gate-logo", src: "/static/logo.svg", alt: "muzip", width: 184, height: 56 }),
+    el("img", { class: "gate-logo", src: "/static/logo.svg", alt: "muzip", width: 211, height: 64 }),
     ...children,
   );
 }
