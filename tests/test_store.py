@@ -106,3 +106,99 @@ def test_recent_tracks_keep_the_latest_25_without_duplicates(tmp_path):
     assert "곡1" not in [t.title for t in recent]  # 오래된 곡은 밀려난다
     assert store.recent(2) == []
     store.close()
+
+
+# ---------------------------------------------------------------- 대시보드에서 만들고 고치기
+
+from hqbot.store import (  # noqa: E402
+    PlaylistConflict,
+    PlaylistForbidden,
+    PlaylistNameTaken,
+    PlaylistNotFound,
+)
+
+
+def test_empty_playlist_is_created_edited_and_keeps_its_songs(tmp_path):
+    store = Store(tmp_path / "bot.sqlite3")
+    made = store.create_playlist(1, 10, "에반", "  여름밤   산책 ", " 밤에 걸으면서\n  듣기 좋은  노래 ")
+    assert (made.name, made.description, made.track_count) == ("여름밤 산책", "밤에 걸으면서\n듣기 좋은 노래", 0)
+    assert store.get_playlist(1, "여름밤 산책").id == made.id  # 디스코드에서 이름으로 불러올 수 있다
+
+    # 디스코드에서 같은 이름으로 저장하면 곡이 채워지고 설명은 남는다
+    filled, replaced = store.save_playlist(1, 10, "에반", "여름밤 산책", tracks(3))
+    assert replaced and filled.id == made.id and filled.description == "밤에 걸으면서\n듣기 좋은 노래"
+
+    edited = store.update_playlist(1, made.id, 10, name="여름밤", description="")
+    assert (edited.name, edited.description, edited.track_count) == ("여름밤", "", 3)
+    assert store.get_playlist(1, "여름밤 산책") is None
+    store.close()
+
+
+def test_playlist_names_are_unique_per_server_and_only_the_owner_can_edit(tmp_path):
+    store = Store(tmp_path / "bot.sqlite3")
+    mine = store.create_playlist(1, 10, "에반", "드라이브")
+    theirs = store.create_playlist(1, 20, "친구", "새벽")
+    store.create_playlist(2, 10, "에반", "드라이브")  # 다른 서버에서는 같은 이름을 쓸 수 있다
+
+    with pytest.raises(PlaylistNameTaken):
+        store.create_playlist(1, 20, "친구", "드라이브")
+    with pytest.raises(PlaylistNameTaken):
+        store.update_playlist(1, mine.id, 10, name="새벽", description="")
+    store.update_playlist(1, mine.id, 10, name="드라이브", description="같은 이름으로 설명만 고침")
+
+    with pytest.raises(PlaylistForbidden):
+        store.update_playlist(1, theirs.id, 10, name="내 것", description="")
+    with pytest.raises(PlaylistForbidden):
+        store.remove_playlist_track(1, theirs.id, 10, 1)
+    with pytest.raises(PlaylistForbidden):
+        store.delete_playlist(1, theirs.id, 10)
+    with pytest.raises(PlaylistNotFound):
+        store.update_playlist(2, mine.id, 10, name="다른 서버", description="")
+    with pytest.raises(PlaylistNotFound):
+        store.delete_playlist(1, 999, 10)
+    assert store.get_playlist_by_id(1, theirs.id).name == "새벽"
+
+    for name, description in (("", ""), ("가" * 41, ""), ("이름", "가" * 201)):
+        with pytest.raises(PlaylistError):
+            store.create_playlist(1, 10, "에반", name, description)
+        with pytest.raises(PlaylistError):
+            store.update_playlist(1, mine.id, 10, name=name, description=description)
+    store.close()
+
+
+def test_removing_a_song_closes_the_gap(tmp_path):
+    store = Store(tmp_path / "bot.sqlite3")
+    playlist, _ = store.save_playlist(1, 10, "에반", "드라이브", tracks(5))
+
+    after = store.remove_playlist_track(1, playlist.id, 10, 2, video_id="v2")
+    assert after.track_count == 4
+    assert [t.title for t in store.playlist_tracks(playlist.id)] == ["곡1", "곡3", "곡4", "곡5"]
+    positions = [row[0] for row in store._db.execute(
+        "SELECT position FROM playlist_tracks WHERE playlist_id = ? ORDER BY position", (playlist.id,))]
+    assert positions == [1, 2, 3, 4]
+
+    # 화면이 낡아서 그 자리에 다른 곡이 있으면 빼지 않는다
+    with pytest.raises(PlaylistConflict):
+        store.remove_playlist_track(1, playlist.id, 10, 2, video_id="v2")
+    with pytest.raises(PlaylistNotFound):
+        store.remove_playlist_track(1, playlist.id, 10, 9)
+    store.remove_playlist_track(1, playlist.id, 10, 4)
+    store.remove_playlist_track(1, playlist.id, 10, 1)
+    assert [t.title for t in store.playlist_tracks(playlist.id)] == ["곡3", "곡4"]
+
+    # 곡을 새로 저장해도 번호가 꼬이지 않는다
+    store.save_playlist(1, 10, "에반", "드라이브", tracks(2, start=7))
+    assert [t.title for t in store.playlist_tracks(playlist.id)] == ["곡7", "곡8"]
+    store.close()
+
+
+def test_playlist_limit_applies_to_the_dashboard_too(tmp_path, monkeypatch):
+    import hqbot.store as store_module
+
+    monkeypatch.setattr(store_module, "PLAYLISTS_PER_GUILD_MAX", 2)
+    store = Store(tmp_path / "bot.sqlite3")
+    store.create_playlist(1, 10, "에반", "하나")
+    store.create_playlist(1, 10, "에반", "둘")
+    with pytest.raises(PlaylistError):
+        store.create_playlist(1, 10, "에반", "셋")
+    store.close()

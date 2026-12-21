@@ -278,7 +278,7 @@ async def test_playlists_are_listed_with_covers_owner_and_votes(site):
     first = detail["tracks"][0]
     assert first == {
         "position": 1, "title": "곡1", "artist": "가수", "duration": 200,
-        "thumbnail": "https://i.ytimg.com/1.jpg", "url": "https://www.youtube.com/watch?v=vid00000001",
+        "thumbnail": "https://i.ytimg.com/1.jpg", "url": "https://www.youtube.com/watch?v=vid00000001", "video_id": "vid00000001",
     }
     assert (await site.client.get(f"/api/playlists/{theirs.id}")).status == 200
 
@@ -289,6 +289,130 @@ async def test_missing_or_foreign_playlists_are_not_found(site):
     for path in (f"/api/playlists/{elsewhere.id}", "/api/playlists/999", "/api/playlists/abc"):
         response = await site.client.get(path)
         assert response.status == 404, path
+
+
+# ---------------------------------------------------------------- 만들기 · 고치기 · 지우기
+
+SAME_SITE = {"Origin": URL}
+
+
+async def test_member_creates_edits_and_deletes_their_own_playlist(site):
+    await login(site)
+    made = await site.client.post(
+        "/api/playlists", json={"name": " 여름밤  산책 ", "description": "밤에 걸으면서 듣기 좋은 노래"}, headers=SAME_SITE
+    )
+    assert made.status == 201
+    body = await made.json()
+    assert (body["name"], body["description"], body["mine"], body["tracks"]) == (
+        "여름밤 산책", "밤에 걸으면서 듣기 좋은 노래", True, [])
+    assert body["owner"] == {"id": str(OWNER), "name": "에반(서버 별명)"}
+    playlist_id = body["id"]
+    assert site.store.get_playlist(GUILD, "여름밤 산책").owner_id == OWNER  # 봇에서 이름으로 불러올 수 있다
+
+    edited = await site.client.patch(
+        f"/api/playlists/{playlist_id}", json={"name": "여름밤", "description": ""}, headers=SAME_SITE
+    )
+    assert edited.status == 200
+    assert ((await edited.json())["name"], site.store.get_playlist_by_id(GUILD, playlist_id).description) == ("여름밤", "")
+
+    gone = await site.client.delete(f"/api/playlists/{playlist_id}", headers=SAME_SITE)
+    assert gone.status == 204
+    assert site.store.get_playlist_by_id(GUILD, playlist_id) is None
+    again = await site.client.delete(f"/api/playlists/{playlist_id}", headers=SAME_SITE)
+    assert again.status == 404 and (await again.json())["code"] == "not_found"
+
+
+async def test_bad_playlist_input_is_refused_with_a_reason(site):
+    site.store.create_playlist(GUILD, OTHER, "친구", "새벽")
+    await login(site)
+
+    taken = await site.client.post("/api/playlists", json={"name": "새벽"}, headers=SAME_SITE)
+    assert taken.status == 409 and (await taken.json())["code"] == "name_taken"
+
+    for payload in ({"name": ""}, {"name": "   "}, {"name": "가" * 41}, {"name": "이름", "description": "가" * 201},
+                    {"name": 5}, {"name": "이름", "description": ["목록"]}, ["목록"], "글자"):
+        response = await site.client.post("/api/playlists", json=payload, headers=SAME_SITE)
+        assert response.status == 400, payload
+    broken = await site.client.post(
+        "/api/playlists", data=b"{", headers={**SAME_SITE, "Content-Type": "application/json"}
+    )
+    assert broken.status == 400
+    huge = await site.client.post("/api/playlists", json={"name": "이름", "description": "가" * 100_000}, headers=SAME_SITE)
+    assert huge.status in (400, 413)
+    assert [p.name for p in site.store.list_playlists(GUILD)] == ["새벽"]
+
+
+async def test_nobody_can_change_someone_elses_playlist(site):
+    theirs, _ = site.store.save_playlist(GUILD, OTHER, "친구", "새벽", songs(1, 2, 3))
+    elsewhere, _ = site.store.save_playlist(GUILD + 1, OWNER, "에반", "다른 서버", songs(1))
+    await login(site)
+
+    attempts = [
+        ("patch", f"/api/playlists/{theirs.id}", {"json": {"name": "내 것", "description": ""}}),
+        ("delete", f"/api/playlists/{theirs.id}", {}),
+        ("delete", f"/api/playlists/{theirs.id}/tracks/1", {}),
+    ]
+    for method, path, extra in attempts:
+        response = await getattr(site.client, method)(path, headers=SAME_SITE, **extra)
+        assert response.status == 403 and (await response.json())["code"] == "not_owner", path
+    # 내가 만들었어도 다른 서버의 것은 이 대시보드에서 건드릴 수 없다
+    for method, path, extra in (
+        ("patch", f"/api/playlists/{elsewhere.id}", {"json": {"name": "이름", "description": ""}}),
+        ("delete", f"/api/playlists/{elsewhere.id}", {}),
+        ("delete", f"/api/playlists/{elsewhere.id}/tracks/1", {}),
+    ):
+        response = await getattr(site.client, method)(path, headers=SAME_SITE, **extra)
+        assert response.status == 404, path
+
+    assert site.store.get_playlist_by_id(GUILD, theirs.id).name == "새벽"
+    assert len(site.store.playlist_tracks(theirs.id)) == 3
+    assert len(site.store.playlist_tracks(elsewhere.id)) == 1
+
+
+async def test_owner_removes_a_song_and_stale_screens_are_caught(site):
+    mine, _ = site.store.save_playlist(GUILD, OWNER, "에반", "드라이브", songs(1, 2, 3))
+    await login(site)
+
+    removed = await site.client.delete(f"/api/playlists/{mine.id}/tracks/2?video=vid00000002", headers=SAME_SITE)
+    assert removed.status == 200
+    body = await removed.json()
+    assert [(t["position"], t["title"]) for t in body["tracks"]] == [(1, "곡1"), (2, "곡3")]
+    assert body["track_count"] == 2
+
+    stale = await site.client.delete(f"/api/playlists/{mine.id}/tracks/2?video=vid00000002", headers=SAME_SITE)
+    assert stale.status == 409 and (await stale.json())["code"] == "changed"
+    for path in (f"/api/playlists/{mine.id}/tracks/9", f"/api/playlists/{mine.id}/tracks/0",
+                 f"/api/playlists/{mine.id}/tracks/-1", f"/api/playlists/{mine.id}/tracks/abc"):
+        assert (await site.client.delete(path, headers=SAME_SITE)).status == 404, path
+    assert [t.title for t in site.store.playlist_tracks(mine.id)] == ["곡1", "곡3"]
+
+
+async def test_writes_need_login_membership_and_a_same_site_request(site):
+    mine, _ = site.store.save_playlist(GUILD, OWNER, "에반", "드라이브", songs(1, 2))
+    writes = [
+        ("post", "/api/playlists", {"json": {"name": "새 플리"}}),
+        ("patch", f"/api/playlists/{mine.id}", {"json": {"name": "바꿈", "description": ""}}),
+        ("delete", f"/api/playlists/{mine.id}/tracks/1", {}),
+        ("delete", f"/api/playlists/{mine.id}", {}),
+    ]
+    for method, path, extra in writes:  # 로그인 전
+        response = await getattr(site.client, method)(path, headers=SAME_SITE, **extra)
+        assert response.status == 401 and (await response.json())["code"] == "login", path
+
+    await login(site)
+    for method, path, extra in writes:  # 다른 사이트가 시킨 요청
+        for headers in ({"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "cross-site"}, {}):
+            response = await getattr(site.client, method)(path, headers=headers, **extra)
+            assert response.status == 403, (path, headers)
+
+    site.members.clear()  # 서버를 나간 뒤
+    site.store._db.execute("UPDATE web_sessions SET checked_at = 0")
+    for method, path, extra in writes:
+        response = await getattr(site.client, method)(path, headers=SAME_SITE, **extra)
+        assert response.status == 403 and (await response.json())["code"] == "not_member", path
+
+    assert [p.name for p in site.store.list_playlists(GUILD)] == ["드라이브"]
+    assert len(site.store.playlist_tracks(mine.id)) == 2
 
 
 # ---------------------------------------------------------------- 그 밖

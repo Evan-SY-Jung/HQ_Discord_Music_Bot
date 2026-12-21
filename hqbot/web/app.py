@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 import secrets
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator
 from urllib.parse import urlsplit
 
 import discord
@@ -15,7 +16,17 @@ from aiohttp import web
 from yarl import URL
 
 from ..models import Track
-from ..store import Playlist, WebSession
+from ..store import (
+    PLAYLIST_DESCRIPTION_MAX,
+    PLAYLIST_NAME_MAX,
+    Playlist,
+    PlaylistConflict,
+    PlaylistError,
+    PlaylistForbidden,
+    PlaylistNameTaken,
+    PlaylistNotFound,
+    WebSession,
+)
 from .discord_oauth import DiscordOAuth, OAuthError, avatar_url
 
 if TYPE_CHECKING:
@@ -28,13 +39,17 @@ SESSION_COOKIE = "hq_session"
 STATE_COOKIE = "hq_oauth_state"
 MEMBER_RECHECK_SECONDS = 10 * 60  # 서버를 나간 사람은 이 시간 안에 접근이 막힌다
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+MAX_BODY_BYTES = 64 * 1024  # 대시보드가 받는 요청은 짧은 글자뿐이다
+FONT_STYLES = "https://fonts.googleapis.com"
+FONT_FILES = "https://fonts.gstatic.com"
 
 CSP = "; ".join(
     [
         "default-src 'self'",
         "img-src 'self' data: https://i.ytimg.com https://*.googleusercontent.com https://*.ggpht.com "
         "https://cdn.discordapp.com https://i.scdn.co",
-        "style-src 'self'",
+        f"style-src 'self' {FONT_STYLES}",
+        f"font-src 'self' {FONT_FILES}",
         "script-src 'self'",
         "connect-src 'self'",
         "frame-ancestors 'none'",
@@ -115,9 +130,9 @@ class Dashboard:
     async def member_session(self, request: web.Request) -> WebSession:
         _, session = await self.session(request)
         if session is None:
-            raise json_error(401, "로그인이 필요합니다.")
+            raise json_error(401, "로그인이 필요합니다.", "login")
         if not session.member:
-            raise json_error(403, "이 서버 멤버만 이용할 수 있습니다.")
+            raise json_error(403, "이 서버 멤버만 이용할 수 있습니다.", "not_member")
         return session
 
     def guild_info(self) -> dict[str, Any]:
@@ -150,6 +165,7 @@ class Dashboard:
             "duration": track.duration,
             "thumbnail": track.thumbnail,
             "url": track.url,
+            "video_id": track.video_id,
         }
 
     # -------------------------------------------------------------- pages
@@ -233,27 +249,112 @@ class Dashboard:
             {"playlists": [self.playlist_json(p, viewer, covers[p.id]) for p in playlists]}
         )
 
-    async def playlist(self, request: web.Request) -> web.StreamResponse:
-        viewer = await self.member_session(request)
-        try:
-            playlist_id = int(request.match_info["playlist_id"])
-        except ValueError:
-            raise json_error(404, "플레이리스트를 찾을 수 없습니다.") from None
-        playlist = self.store.get_playlist_by_id(self.guild_id, playlist_id)
-        if playlist is None:
-            raise json_error(404, "플레이리스트를 찾을 수 없습니다.")
+    @staticmethod
+    def _number(request: web.Request, name: str) -> int:
+        text = request.match_info[name]
+        if not text.isascii() or not text.isdigit() or len(text) > 18:
+            raise json_error(404, "플레이리스트를 찾을 수 없습니다.", "not_found")
+        return int(text)
+
+    def detail_json(self, playlist: Playlist, viewer: WebSession) -> dict[str, Any]:
         tracks = self.store.playlist_tracks(playlist.id)
         body = self.playlist_json(playlist, viewer, self.store.playlist_covers([playlist.id])[playlist.id])
         body["my_vote"] = self.store.my_vote(playlist.id, viewer.user_id)
         body["tracks"] = [self.track_json(i, t) for i, t in enumerate(tracks, start=1)]
-        return web.json_response(body)
+        return body
+
+    async def playlist(self, request: web.Request) -> web.StreamResponse:
+        viewer = await self.member_session(request)
+        playlist = self.store.get_playlist_by_id(self.guild_id, self._number(request, "playlist_id"))
+        if playlist is None:
+            raise json_error(404, "플레이리스트를 찾을 수 없습니다.", "not_found")
+        return web.json_response(self.detail_json(playlist, viewer))
+
+    @staticmethod
+    async def _text_fields(request: web.Request) -> tuple[str, str]:
+        """요청에 담긴 제목과 설명. 길이는 저장할 때 다시 확인한다."""
+        try:
+            body = await request.json()
+        except Exception:  # 잘못된 JSON, 너무 큰 본문 등
+            raise json_error(400, "요청을 읽을 수 없습니다.") from None
+        if not isinstance(body, dict):
+            raise json_error(400, "요청을 읽을 수 없습니다.")
+        name = body.get("name", "")
+        description = body.get("description", "")
+        if not isinstance(name, str) or not isinstance(description, str):
+            raise json_error(400, "제목과 설명은 글자여야 합니다.")
+        if len(name) > PLAYLIST_NAME_MAX * 4 or len(description) > PLAYLIST_DESCRIPTION_MAX * 4:
+            raise json_error(400, "제목이나 설명이 너무 깁니다.")
+        return name, description
+
+    async def create_playlist(self, request: web.Request) -> web.StreamResponse:
+        viewer = await self.member_session(request)
+        name, description = await self._text_fields(request)
+        with playlist_errors():
+            playlist = self.store.create_playlist(
+                self.guild_id, viewer.user_id, viewer.display_name, name, description
+            )
+        log.info("대시보드: %s 님이 플레이리스트 '%s' 을(를) 만듦", viewer.display_name, playlist.name)
+        return web.json_response(self.detail_json(playlist, viewer), status=201)
+
+    async def update_playlist(self, request: web.Request) -> web.StreamResponse:
+        viewer = await self.member_session(request)
+        playlist_id = self._number(request, "playlist_id")
+        name, description = await self._text_fields(request)
+        with playlist_errors():
+            playlist = self.store.update_playlist(
+                self.guild_id, playlist_id, viewer.user_id, name=name, description=description
+            )
+        return web.json_response(self.detail_json(playlist, viewer))
+
+    async def delete_playlist(self, request: web.Request) -> web.StreamResponse:
+        viewer = await self.member_session(request)
+        playlist_id = self._number(request, "playlist_id")
+        with playlist_errors():
+            # 대시보드에서는 서버 관리자라도 남의 플레이리스트를 지울 수 없다.
+            playlist = self.store.delete_playlist(self.guild_id, playlist_id, viewer.user_id)
+        log.info("대시보드: %s 님이 플레이리스트 '%s' 을(를) 지움", viewer.display_name, playlist.name)
+        return web.Response(status=204)
+
+    async def remove_track(self, request: web.Request) -> web.StreamResponse:
+        viewer = await self.member_session(request)
+        playlist_id = self._number(request, "playlist_id")
+        position = self._number(request, "position")
+        video_id = request.query.get("video")
+        with playlist_errors():
+            playlist = self.store.remove_playlist_track(
+                self.guild_id, playlist_id, viewer.user_id, position, video_id=video_id
+            )
+        return web.json_response(self.detail_json(playlist, viewer))
 
 
-def json_error(status: int, message: str) -> web.HTTPException:
-    error_class = {400: web.HTTPBadRequest, 401: web.HTTPUnauthorized, 403: web.HTTPForbidden, 404: web.HTTPNotFound}
+def json_error(status: int, message: str, code: str | None = None) -> web.HTTPException:
+    """화면이 읽을 수 있는 오류. code 는 화면이 자기 말투로 바꿔 보여줄 때 쓴다."""
+    error_class = {
+        400: web.HTTPBadRequest, 401: web.HTTPUnauthorized, 403: web.HTTPForbidden, 404: web.HTTPNotFound,
+        409: web.HTTPConflict,
+    }
+    body = {"error": message} if code is None else {"error": message, "code": code}
     return error_class.get(status, web.HTTPInternalServerError)(
-        text=web.json_response({"error": message}).text, content_type="application/json"
+        text=web.json_response(body).text, content_type="application/json"
     )
+
+
+@contextmanager
+def playlist_errors() -> Iterator[None]:
+    """저장소가 거절한 이유를 알맞은 응답으로 바꾼다."""
+    try:
+        yield
+    except PlaylistNotFound as exc:
+        raise json_error(404, str(exc), "not_found") from None
+    except PlaylistForbidden as exc:
+        raise json_error(403, str(exc), "not_owner") from None
+    except PlaylistNameTaken as exc:
+        raise json_error(409, str(exc), "name_taken") from None
+    except PlaylistConflict as exc:
+        raise json_error(409, str(exc), "changed") from None
+    except PlaylistError as exc:
+        raise json_error(400, str(exc)) from None
 
 
 def security_middleware(origin: str) -> Callable:
@@ -302,13 +403,17 @@ def create_app(
     )
     dashboard = Dashboard(bot, oauth, member_lookup or bot_member_lookup(bot))
 
-    app = web.Application(middlewares=[security_middleware(dashboard.origin)])
+    app = web.Application(middlewares=[security_middleware(dashboard.origin)], client_max_size=MAX_BODY_BYTES)
     app.router.add_get("/", dashboard.index)
     app.router.add_get("/auth/login", dashboard.login)
     app.router.add_get("/auth/callback", dashboard.callback)
     app.router.add_post("/auth/logout", dashboard.logout)
     app.router.add_get("/api/me", dashboard.me)
     app.router.add_get("/api/playlists", dashboard.playlists)
+    app.router.add_post("/api/playlists", dashboard.create_playlist)
     app.router.add_get("/api/playlists/{playlist_id}", dashboard.playlist)
+    app.router.add_patch("/api/playlists/{playlist_id}", dashboard.update_playlist)
+    app.router.add_delete("/api/playlists/{playlist_id}", dashboard.delete_playlist)
+    app.router.add_delete("/api/playlists/{playlist_id}/tracks/{position}", dashboard.remove_track)
     app.router.add_static("/static/", STATIC_DIR, append_version=True)
     return app

@@ -4,24 +4,27 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="same-origin">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0c0c0d">
   <title>HQ Music</title>
   <link rel="icon" href="data:,">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&amp;family=Gothic+A1:wght@400;500;600;700;800;900&amp;display=swap">
   <link rel="stylesheet" href="/static/app.css">
   <script src="/static/app.js" defer></script>
 </head>
 <body>
-  <header class="topbar">
-    <a class="brand" href="#/">
-      <span class="brand-mark" aria-hidden="true">♪</span>
-      <span class="brand-text">HQ Music</span>
-      <span class="brand-guild" id="guild-name"></span>
-    </a>
-    <div class="account" id="account"></div>
-  </header>
-  <div class="layout">
-    <aside class="sidebar" id="sidebar" aria-label="내 플리"></aside>
-    <main class="content" id="content" tabindex="-1"></main>
+  <div class="app" id="app">
+    <aside class="sidebar" id="sidebar" aria-label="메뉴"></aside>
+    <div class="backdrop" id="backdrop"></div>
+    <div class="main" id="main">
+      <div class="banner" id="banner" aria-hidden="true"></div>
+      <div class="topline" id="topline"></div>
+      <main class="content" id="content" tabindex="-1"></main>
+    </div>
   </div>
+  <dialog class="modal" id="modal"></dialog>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

@@ -19,6 +19,7 @@ from .models import Track
 
 RECENT_LIMIT = 25
 PLAYLIST_NAME_MAX = 40
+PLAYLIST_DESCRIPTION_MAX = 200
 PLAYLIST_TRACK_MAX = 500
 PLAYLISTS_PER_GUILD_MAX = 100
 SESSION_SECONDS = 30 * 24 * 3600  # 대시보드 로그인 유지 기간
@@ -27,6 +28,22 @@ COVER_IMAGES = 4
 
 class PlaylistError(Exception):
     """사용자에게 그대로 보여줄 수 있는 플레이리스트 관련 오류."""
+
+
+class PlaylistForbidden(PlaylistError):
+    """만든 사람이 아니라서 할 수 없는 일."""
+
+
+class PlaylistNotFound(PlaylistError):
+    """그런 플레이리스트(또는 곡)가 없음."""
+
+
+class PlaylistNameTaken(PlaylistError):
+    """이 서버에 같은 이름의 플레이리스트가 이미 있음."""
+
+
+class PlaylistConflict(PlaylistError):
+    """화면에 보이던 것과 저장된 것이 달라서 그대로 하면 엉뚱한 것이 바뀜."""
 
 
 @dataclass(frozen=True)
@@ -327,11 +344,7 @@ class Store:
 
         (저장된 플레이리스트, 덮어썼는지)를 돌려준다.
         """
-        name = " ".join(name.split())
-        if not name:
-            raise PlaylistError("플레이리스트 이름을 입력해 주세요.")
-        if len(name) > PLAYLIST_NAME_MAX:
-            raise PlaylistError(f"이름은 {PLAYLIST_NAME_MAX}자까지 쓸 수 있습니다.")
+        name = self._clean_name(name)
         if not tracks:
             raise PlaylistError("저장할 곡이 없습니다.")
         tracks = tracks[:PLAYLIST_TRACK_MAX]
@@ -371,12 +384,111 @@ class Store:
         assert saved is not None
         return saved, existing is not None
 
+    @staticmethod
+    def _clean_name(name: str) -> str:
+        name = " ".join(name.split())
+        if not name:
+            raise PlaylistError("플레이리스트 이름을 입력해 주세요.")
+        if len(name) > PLAYLIST_NAME_MAX:
+            raise PlaylistError(f"이름은 {PLAYLIST_NAME_MAX}자까지 쓸 수 있습니다.")
+        return name
+
+    @staticmethod
+    def _clean_description(description: str) -> str:
+        description = "\n".join(" ".join(line.split()) for line in description.strip().splitlines())
+        if len(description) > PLAYLIST_DESCRIPTION_MAX:
+            raise PlaylistError(f"설명은 {PLAYLIST_DESCRIPTION_MAX}자까지 쓸 수 있습니다.")
+        return description
+
+    def _own_playlist(self, guild_id: int, playlist_id: int, user_id: int) -> Playlist:
+        playlist = self.get_playlist_by_id(guild_id, playlist_id)
+        if playlist is None:
+            raise PlaylistNotFound("플레이리스트를 찾을 수 없습니다.")
+        if playlist.owner_id != user_id:
+            raise PlaylistForbidden("내가 만든 플레이리스트만 고칠 수 있습니다.")
+        return playlist
+
+    def create_playlist(
+        self, guild_id: int, owner_id: int, owner_name: str | None, name: str, description: str = ""
+    ) -> Playlist:
+        """곡이 없는 새 플레이리스트를 만든다(대시보드). 이름은 서버 안에서 하나뿐이어야 한다."""
+        name = self._clean_name(name)
+        description = self._clean_description(description)
+        count = self._db.execute("SELECT COUNT(*) FROM playlists WHERE guild_id = ?", (guild_id,)).fetchone()[0]
+        if count >= PLAYLISTS_PER_GUILD_MAX:
+            raise PlaylistError(f"플레이리스트는 서버당 {PLAYLISTS_PER_GUILD_MAX}개까지 저장할 수 있습니다.")
+        now = time.time()
+        try:
+            with self._db:
+                cursor = self._db.execute(
+                    "INSERT INTO playlists (guild_id, owner_id, owner_name, name, created_at, updated_at, description) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (guild_id, owner_id, owner_name, name, now, now, description),
+                )
+        except sqlite3.IntegrityError:
+            raise PlaylistNameTaken("같은 이름의 플레이리스트가 이미 있습니다. 다른 이름을 써 주세요.") from None
+        created = self.get_playlist_by_id(guild_id, cursor.lastrowid)  # type: ignore[arg-type]
+        assert created is not None
+        return created
+
+    def update_playlist(
+        self, guild_id: int, playlist_id: int, user_id: int, *, name: str, description: str
+    ) -> Playlist:
+        """제목과 설명을 고친다. 만든 사람만 할 수 있다."""
+        self._own_playlist(guild_id, playlist_id, user_id)
+        name = self._clean_name(name)
+        description = self._clean_description(description)
+        try:
+            with self._db:
+                self._db.execute(
+                    "UPDATE playlists SET name = ?, description = ?, updated_at = ? WHERE id = ?",
+                    (name, description, time.time(), playlist_id),
+                )
+        except sqlite3.IntegrityError:
+            raise PlaylistNameTaken("같은 이름의 플레이리스트가 이미 있습니다. 다른 이름을 써 주세요.") from None
+        updated = self.get_playlist_by_id(guild_id, playlist_id)
+        assert updated is not None
+        return updated
+
+    def remove_playlist_track(
+        self, guild_id: int, playlist_id: int, user_id: int, position: int, *, video_id: str | None = None
+    ) -> Playlist:
+        """position 번째 곡을 빼고 뒤의 곡을 한 칸씩 당긴다. 만든 사람만 할 수 있다.
+
+        video_id 를 주면 그 자리에 그 곡이 있을 때만 뺀다(다른 창에서 목록이 바뀐 경우를 막는다).
+        """
+        self._own_playlist(guild_id, playlist_id, user_id)
+        row = self._db.execute(
+            "SELECT video_id FROM playlist_tracks WHERE playlist_id = ? AND position = ?", (playlist_id, position)
+        ).fetchone()
+        if row is None:
+            raise PlaylistNotFound("그 곡을 찾을 수 없습니다.")
+        if video_id is not None and row[0] != video_id:
+            raise PlaylistConflict("목록이 바뀌었습니다. 새로 불러온 뒤 다시 해 주세요.")
+        with self._db:
+            self._db.execute(
+                "DELETE FROM playlist_tracks WHERE playlist_id = ? AND position = ?", (playlist_id, position)
+            )
+            # 번호가 겹치지 않도록 음수로 잠깐 옮겼다가 한 칸 당긴 자리로 되돌린다.
+            self._db.execute(
+                "UPDATE playlist_tracks SET position = -position WHERE playlist_id = ? AND position > ?",
+                (playlist_id, position),
+            )
+            self._db.execute(
+                "UPDATE playlist_tracks SET position = -position - 1 WHERE playlist_id = ? AND position < 0",
+                (playlist_id,),
+            )
+            self._db.execute("UPDATE playlists SET updated_at = ? WHERE id = ?", (time.time(), playlist_id))
+        updated = self.get_playlist_by_id(guild_id, playlist_id)
+        assert updated is not None
+        return updated
+
     def delete_playlist(self, guild_id: int, playlist_id: int, user_id: int, *, can_manage: bool = False) -> Playlist:
         playlist = self.get_playlist_by_id(guild_id, playlist_id)
         if playlist is None:
-            raise PlaylistError("플레이리스트를 찾을 수 없습니다.")
+            raise PlaylistNotFound("플레이리스트를 찾을 수 없습니다.")
         if playlist.owner_id != user_id and not can_manage:
-            raise PlaylistError("만든 사람이나 서버 관리자만 지울 수 있습니다.")
+            raise PlaylistForbidden("만든 사람이나 서버 관리자만 지울 수 있습니다.")
         self._db.execute("DELETE FROM playlists WHERE id = ?", (playlist_id,))
         self._db.commit()
         return playlist
