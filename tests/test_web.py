@@ -105,7 +105,7 @@ async def login(world, code="abc"):
 async def test_page_loads_and_everything_else_needs_login(site):
     page = await site.client.get("/")
     assert page.status == 200 and "<title>muzip</title>" in await page.text()
-    for asset in ("/static/app.js", "/static/app.css", "/static/logo.svg", "/static/logo-mark.svg"):
+    for asset in ("/static/app.js", "/static/app.css", "/static/logo.svg", "/static/logo-small.svg", "/static/logo-mark.svg"):
         assert (await site.client.get(asset)).status == 200
     # 화면 주소(/mine, /playlist/3)는 모두 같은 첫 화면을 준다. 내용은 로그인해야 받을 수 있다.
     for path in ("/mine", "/playlist/3"):

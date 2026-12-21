@@ -228,7 +228,7 @@ function brand() {
   return el(
     "a",
     { class: "brand", href: "/", "aria-label": "muzip 홈" },
-    el("img", { class: "logo", src: "/static/logo.svg", alt: "muzip", width: 132, height: 40 }),
+    el("img", { class: "logo", src: "/static/logo-small.svg", alt: "muzip", width: 118, height: 36 }),
   );
 }
 

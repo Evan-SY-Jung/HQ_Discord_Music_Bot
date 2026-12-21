@@ -106,7 +106,7 @@ svg { flex: none; }
 
 .side-head { display: flex; align-items: center; gap: 10px; min-height: 40px; }
 .brand { display: flex; align-items: center; border-radius: 8px; }
-.logo { height: 40px; width: auto; } /* 글자 선이 가늘어서 이보다 작으면 선이 뭉개진다 */
+.logo { height: 36px; width: auto; } /* 작은 크기용 로고(logo-small.svg): 글자 선을 굵게 한 것 */
 .side-head .icon-btn, .topline .icon-btn { width: 40px; height: 40px; border-radius: 50%; color: var(--text); }
 
 .icon-btn {
