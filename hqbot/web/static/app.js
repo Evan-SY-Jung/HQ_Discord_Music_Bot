@@ -5,6 +5,7 @@
 const NAME_MAX = 40;
 const DESCRIPTION_MAX = 200;
 const NARROW = window.matchMedia("(max-width: 900px)");
+const LOGO = "/static/muzip-02";
 
 const state = {
   me: null,
@@ -228,7 +229,13 @@ function brand() {
   return el(
     "a",
     { class: "brand", href: "/", "aria-label": "muzip 홈" },
-    el("img", { class: "logo", src: "/static/logo-small.svg", alt: "muzip", width: 118, height: 36 }),
+    // 헤더용 로고는 정해진 크기에서 가장 또렷하다: 넓은 화면 145×44, 좁은 화면 112×34
+    el(
+      "picture",
+      {},
+      el("source", { media: "(max-width: 767px)", srcset: `${LOGO}/header-34-on-dark.svg`, width: 112, height: 34 }),
+      el("img", { class: "logo", src: `${LOGO}/header-44-on-dark.svg`, alt: "muzip", width: 145, height: 44 }),
+    ),
   );
 }
 
@@ -382,7 +389,7 @@ function gate(...children) {
   return el(
     "section",
     { class: "gate" },
-    el("img", { class: "gate-logo", src: "/static/logo.svg", alt: "muzip", width: 211, height: 64 }),
+    el("img", { class: "gate-logo", src: `${LOGO}/muzip-02-hq-on-dark.svg`, alt: "muzip", height: 64 }),
     ...children,
   );
 }

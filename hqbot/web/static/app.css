@@ -84,7 +84,7 @@ svg { flex: none; }
 .content { display: flex; flex-direction: column; gap: 40px; min-width: 0; }
 .content.tight { gap: 32px; }
 
-.topline { display: none; align-items: center; gap: 10px; min-height: 40px; margin: -12px 0 -8px; }
+.topline { display: none; align-items: center; gap: 10px; min-height: 44px; margin: -14px 0 -8px; }
 .app:not(.side-open):not(.gated) .topline { display: flex; }
 .topline .icon-btn { display: none; } /* 넓은 화면에서는 메뉴 버튼이 접힌 사이드바에 있다 */
 
@@ -104,9 +104,9 @@ svg { flex: none; }
 
 /* ───────────────────────────── 사이드바 */
 
-.side-head { display: flex; align-items: center; gap: 10px; min-height: 40px; }
+.side-head { display: flex; align-items: center; gap: 10px; min-height: 44px; }
 .brand { display: flex; align-items: center; border-radius: 8px; }
-.logo { height: 36px; width: auto; } /* 작은 크기용 로고(logo-small.svg): 글자 선을 굵게 한 것 */
+.logo { display: block; width: 145px; height: 44px; } /* 헤더용 로고: 이 크기 그대로 써야 또렷하다 */
 .side-head .icon-btn, .topline .icon-btn { width: 40px; height: 40px; border-radius: 50%; color: var(--text); }
 
 .icon-btn {
@@ -387,6 +387,10 @@ textarea.input { height: auto; padding: 12px 14px; resize: none; line-height: 1.
   .main { padding: 28px 20px 48px; }
   .page-title h1 { font-size: 36px; }
   .hero-text h1 { font-size: 34px; }
+}
+
+@media (max-width: 767px) {
+  .logo { width: 112px; height: 34px; }
 }
 
 @media (max-width: 560px) {
