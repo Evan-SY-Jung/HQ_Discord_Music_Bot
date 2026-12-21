@@ -156,12 +156,16 @@ Docker 없이 실행할 때는 `.env`의 `COMPOSE_PROFILES`, `WARP_PROXY` 두 �
 |---|---|
 | 홈 | 서버의 모든 플레이리스트 보기(최신순 / 오래된 순) |
 | 내 플리 | 내가 만든 플레이리스트 찾기, 새로 만들기, 삭제(제목을 똑같이 입력해야 지워짐) |
-| 플레이리스트 | 담긴 곡 보기. 내 것이면 제목·설명 수정, 곡 빼기 |
+| 플레이리스트 | 담긴 곡 보기, 링크 복사. 내 것이면 제목·설명 수정, 썸네일 사진 바꾸기, 곡 빼기, 삭제 |
+
+화면 주소는 `/`(홈), `/mine`(내 플리), `/playlist/번호` 입니다. 로그인하지 않은 사람이 플레이리스트 링크로 들어오면 로그인한 뒤 그 플레이리스트로 돌아갑니다.
 
 - 대시보드에서 만든 플레이리스트는 디스코드의 `/플리불러오기` 에서 같은 이름으로 불러올 수 있습니다. 이름은 서버 안에서 하나뿐이어야 합니다.
 - 고치고 지우는 것은 만든 사람만 할 수 있습니다(대시보드에서는 서버 관리자도 남의 것을 지울 수 없습니다. 디스코드의 `/플리삭제` 는 관리자도 가능합니다).
 - 검색해서 곡 담기, 링크로 가져오기, 좋아요·싫어요는 다음 업데이트에서 붙습니다.
 - 글꼴(Manrope, Gothic A1)은 Google Fonts에서, 곡 표지는 유튜브에서 방문자의 브라우저가 직접 받아 옵니다.
+- 올린 썸네일 사진은 `data/covers/` 에 저장되고 서버 멤버만 볼 수 있습니다. 사진은 브라우저에서 640×640 JPG로 줄여서 올라가며, 서버는 JPG·PNG·WebP(2MB 이하)만 받습니다.
+- 로그인 버튼에 디스코드 아이콘을 넣으려면 디스코드가 배포하는 공식 아이콘 파일을 `hqbot/web/static/discord-mark.svg` 로 넣으세요. 파일이 있으면 버튼에 나타납니다.
 
 - 로그인하지 않으면 로그인 화면만 보입니다. 로그인해도 이 서버 멤버가 아니면 아무것도 볼 수 없습니다.
 - 서버를 나간 사람은 10분 안에 접근이 막힙니다. 로그인은 30일 동안 유지됩니다.
@@ -223,6 +227,17 @@ sudo docker compose up -d
 ```bash
 sudo docker compose logs --tail 50 bot     # 대시보드가 켜졌는지
 sudo docker compose logs --tail 50 caddy   # 인증서 발급 문제
+```
+
+**같은 서버에서 다른 Caddy가 이미 80, 443 포트를 쓰는 경우**
+
+`Bind for 0.0.0.0:80 failed: port is already allocated` 가 나오면 이 봇의 Caddy는 켜지 말고(`COMPOSE_PROFILES` 에서 `web` 을 빼고 `sudo docker rm hq-caddy`), 이미 돌고 있는 Caddy가 이 주소도 받게 합니다. 그 Caddy의 컨테이너를 이 봇의 Docker 네트워크(`hq_discord_music_bot_default`)에 연결하고, Caddyfile에 아래 블록을 추가하면 됩니다.
+
+```
+music.내도메인 {
+	encode zstd gzip
+	reverse_proxy hq-music-bot:8080
+}
 ```
 
 | 증상 | 확인할 것 |
@@ -407,7 +422,7 @@ hqbot/
 
 | 테이블 | 열 |
 |---|---|
-| `playlists` | `id`, `guild_id`, `owner_id`, `owner_name`, `name`(서버 안에서 유일), `description`, `created_at`, `updated_at` |
+| `playlists` | `id`, `guild_id`, `owner_id`, `owner_name`, `name`(서버 안에서 유일), `description`, `cover`(올린 썸네일 파일 이름, 없으면 비어 있음), `created_at`, `updated_at` |
 | `playlist_tracks` | `playlist_id`, `position`(1부터, 플레이리스트 안에서 유일), `title`, `artist`, `duration`(초), `video_id`(유튜브 영상 ID), `page_url`, `thumbnail` |
 | `playlist_votes` | `playlist_id`, `user_id`, `value`(1 좋아요 / -1 싫어요), `created_at` |
 | `recent_tracks` | `guild_id`, `video_id`, `title`, `artist`, `duration`, `thumbnail`, `played_at` |

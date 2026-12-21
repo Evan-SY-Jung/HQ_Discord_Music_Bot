@@ -59,6 +59,7 @@ class Playlist:
     description: str = ""
     likes: int = 0
     dislikes: int = 0
+    cover: str | None = None  # 올린 표지 사진의 파일 이름
 
 
 @dataclass(frozen=True)
@@ -163,6 +164,9 @@ class Store:
         columns = {row[1] for row in self._db.execute("PRAGMA table_info(playlists)")}
         if "description" not in columns:
             self._db.execute("ALTER TABLE playlists ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+        if "cover" not in columns:
+            # 대시보드에서 올린 표지 사진의 파일 이름(data/covers 안). 없으면 담긴 곡의 표지를 쓴다.
+            self._db.execute("ALTER TABLE playlists ADD COLUMN cover TEXT")
 
     def close(self) -> None:
         self._db.close()
@@ -260,14 +264,15 @@ class Store:
         return Playlist(
             id=row[0], guild_id=row[1], owner_id=row[2], owner_name=row[3], name=row[4],
             track_count=row[5], total_seconds=row[6] or 0, updated_at=row[7],
-            description=row[8] or "", likes=row[9], dislikes=row[10],
+            description=row[8] or "", likes=row[9], dislikes=row[10], cover=row[11],
         )
 
     _PLAYLIST_QUERY = """
         SELECT p.id, p.guild_id, p.owner_id, p.owner_name, p.name,
                COUNT(t.position), SUM(t.duration), p.updated_at, p.description,
                (SELECT COUNT(*) FROM playlist_votes v WHERE v.playlist_id = p.id AND v.value = 1),
-               (SELECT COUNT(*) FROM playlist_votes v WHERE v.playlist_id = p.id AND v.value = -1)
+               (SELECT COUNT(*) FROM playlist_votes v WHERE v.playlist_id = p.id AND v.value = -1),
+               p.cover
         FROM playlists p LEFT JOIN playlist_tracks t ON t.playlist_id = p.id
     """
 
@@ -400,7 +405,7 @@ class Store:
             raise PlaylistError(f"설명은 {PLAYLIST_DESCRIPTION_MAX}자까지 쓸 수 있습니다.")
         return description
 
-    def _own_playlist(self, guild_id: int, playlist_id: int, user_id: int) -> Playlist:
+    def own_playlist(self, guild_id: int, playlist_id: int, user_id: int) -> Playlist:
         playlist = self.get_playlist_by_id(guild_id, playlist_id)
         if playlist is None:
             raise PlaylistNotFound("플레이리스트를 찾을 수 없습니다.")
@@ -435,7 +440,7 @@ class Store:
         self, guild_id: int, playlist_id: int, user_id: int, *, name: str, description: str
     ) -> Playlist:
         """제목과 설명을 고친다. 만든 사람만 할 수 있다."""
-        self._own_playlist(guild_id, playlist_id, user_id)
+        self.own_playlist(guild_id, playlist_id, user_id)
         name = self._clean_name(name)
         description = self._clean_description(description)
         try:
@@ -450,6 +455,23 @@ class Store:
         assert updated is not None
         return updated
 
+    def set_playlist_cover(
+        self, guild_id: int, playlist_id: int, user_id: int, cover: str | None
+    ) -> tuple[Playlist, str | None]:
+        """표지 사진 파일 이름을 바꾼다(None 이면 기본 표지). (바뀐 플레이리스트, 전에 쓰던 파일 이름)을 돌려준다."""
+        before = self.own_playlist(guild_id, playlist_id, user_id)
+        with self._db:
+            self._db.execute(
+                "UPDATE playlists SET cover = ?, updated_at = ? WHERE id = ?", (cover, time.time(), playlist_id)
+            )
+        updated = self.get_playlist_by_id(guild_id, playlist_id)
+        assert updated is not None
+        return updated, before.cover
+
+    def cover_files(self) -> set[str]:
+        """지금 쓰이고 있는 표지 사진 파일 이름 전부."""
+        return {row[0] for row in self._db.execute("SELECT cover FROM playlists WHERE cover IS NOT NULL")}
+
     def remove_playlist_track(
         self, guild_id: int, playlist_id: int, user_id: int, position: int, *, video_id: str | None = None
     ) -> Playlist:
@@ -457,7 +479,7 @@ class Store:
 
         video_id 를 주면 그 자리에 그 곡이 있을 때만 뺀다(다른 창에서 목록이 바뀐 경우를 막는다).
         """
-        self._own_playlist(guild_id, playlist_id, user_id)
+        self.own_playlist(guild_id, playlist_id, user_id)
         row = self._db.execute(
             "SELECT video_id FROM playlist_tracks WHERE playlist_id = ? AND position = ?", (playlist_id, position)
         ).fetchone()

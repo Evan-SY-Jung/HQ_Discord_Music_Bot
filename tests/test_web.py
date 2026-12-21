@@ -104,12 +104,18 @@ async def login(world, code="abc"):
 
 async def test_page_loads_and_everything_else_needs_login(site):
     page = await site.client.get("/")
-    assert page.status == 200 and "<title>HQ Music</title>" in await page.text()
-    for asset in ("/static/app.js", "/static/app.css"):
+    assert page.status == 200 and "<title>muzip</title>" in await page.text()
+    for asset in ("/static/app.js", "/static/app.css", "/static/logo.svg", "/static/logo-mark.svg"):
         assert (await site.client.get(asset)).status == 200
+    # 화면 주소(/mine, /playlist/3)는 모두 같은 첫 화면을 준다. 내용은 로그인해야 받을 수 있다.
+    for path in ("/mine", "/playlist/3"):
+        deep = await site.client.get(path)
+        assert deep.status == 200 and "<title>muzip</title>" in await deep.text(), path
+    for path in ("/playlist/abc", "/playlist/3/extra", "/nothing", "/playlist/"):
+        assert (await site.client.get(path)).status == 404, path
 
     me = await (await site.client.get("/api/me")).json()
-    assert me == {"logged_in": False, "guild": {"name": "우리 서버", "icon": None}}
+    assert me == {"logged_in": False, "guild": {"name": "우리 서버", "icon": None}, "discord_mark": False}
 
     for path in ("/api/playlists", "/api/playlists/1"):
         response = await site.client.get(path)
@@ -413,6 +419,138 @@ async def test_writes_need_login_membership_and_a_same_site_request(site):
 
     assert [p.name for p in site.store.list_playlists(GUILD)] == ["드라이브"]
     assert len(site.store.playlist_tracks(mine.id)) == 2
+
+
+# ---------------------------------------------------------------- 로그인 뒤 보려던 화면으로
+
+
+async def test_login_returns_to_the_page_that_was_asked_for(site):
+    start = await site.client.get("/auth/login?next=/playlist/12", allow_redirects=False)
+    state = parse_qs(urlsplit(start.headers["Location"]).query)["state"][0]
+    back = await site.client.get(f"/auth/callback?code=abc&state={state}", allow_redirects=False)
+    assert back.status == 302 and back.headers["Location"] == "/playlist/12"
+
+    # 그다음 로그인은 다시 홈으로 간다(지난 주소가 남지 않는다)
+    again = await login(site)
+    assert again.headers["Location"] == "/"
+
+
+async def test_login_never_sends_people_to_another_site(site):
+    for wanted in ("https://evil.example", "//evil.example", "/\\evil.example", "/playlist/1/../../x",
+                   "/auth/logout", "/api/me", "/mine?x=1", "/playlist/1#x", "javascript:alert(1)", ""):
+        start = await site.client.get("/auth/login", params={"next": wanted}, allow_redirects=False)
+        state = parse_qs(urlsplit(start.headers["Location"]).query)["state"][0]
+        back = await site.client.get(f"/auth/callback?code=abc&state={state}", allow_redirects=False)
+        assert back.headers["Location"] == "/", wanted
+    # 누가 쿠키를 직접 바꿔 넣어도 마찬가지다
+    start = await site.client.get("/auth/login", allow_redirects=False)
+    state = parse_qs(urlsplit(start.headers["Location"]).query)["state"][0]
+    back = await site.client.get(
+        f"/auth/callback?code=abc&state={state}", allow_redirects=False,
+        headers={"Cookie": f"hq_oauth_state={state}; hq_next=https://evil.example"},
+    )
+    assert back.headers["Location"] in ("/", "/?login=failed")
+
+
+# ---------------------------------------------------------------- 표지 사진
+
+JPEG = b"\xff\xd8\xff\xe0" + b"j" * 300
+PNG = b"\x89PNG\r\n\x1a\n" + b"p" * 300
+WEBP = b"RIFF\x00\x00\x00\x00WEBPVP8 " + b"w" * 300
+
+
+def cover_files(site):
+    folder = site.bot.config.data_dir / "covers"
+    return sorted(path.name for path in folder.iterdir()) if folder.is_dir() else []
+
+
+async def test_owner_uploads_replaces_and_resets_a_cover(site):
+    mine, _ = site.store.save_playlist(GUILD, OWNER, "에반", "드라이브", songs(1, 2))
+    await login(site)
+    assert (await (await site.client.get(f"/api/playlists/{mine.id}")).json())["cover"] is None
+
+    first = await site.client.put(f"/api/playlists/{mine.id}/cover", data=JPEG, headers=SAME_SITE)
+    assert first.status == 200
+    address = (await first.json())["cover"]
+    assert address.startswith(f"/covers/{mine.id}-") and address.endswith(".jpg")
+    shown = await site.client.get(address)
+    assert shown.status == 200 and await shown.read() == JPEG
+    assert shown.headers["Content-Type"] == "image/jpeg" and shown.headers["X-Content-Type-Options"] == "nosniff"
+    listing = (await (await site.client.get("/api/playlists")).json())["playlists"][0]
+    assert listing["cover"] == address and listing["covers"]  # 곡 표지는 그대로 남아 있다
+
+    # 보낸 쪽이 적은 종류가 아니라 실제 내용으로 종류를 정한다. 새 사진을 올리면 예전 파일은 지운다.
+    second = await site.client.put(
+        f"/api/playlists/{mine.id}/cover", data=PNG, headers={**SAME_SITE, "Content-Type": "image/jpeg"}
+    )
+    newer = (await second.json())["cover"]
+    assert newer.endswith(".png") and newer != address
+    assert (await site.client.get(newer)).headers["Content-Type"] == "image/png"
+    assert (await site.client.get(address)).status == 404
+    assert cover_files(site) == [newer.rsplit("/", 1)[1]]
+    assert (await (await site.client.put(f"/api/playlists/{mine.id}/cover", data=WEBP, headers=SAME_SITE)).json())[
+        "cover"].endswith(".webp")
+
+    reset = await site.client.delete(f"/api/playlists/{mine.id}/cover", headers=SAME_SITE)
+    assert reset.status == 200 and (await reset.json())["cover"] is None
+    assert cover_files(site) == []
+
+
+async def test_only_real_small_images_are_accepted(site):
+    mine, _ = site.store.save_playlist(GUILD, OWNER, "에반", "드라이브", songs(1))
+    await login(site)
+    path = f"/api/playlists/{mine.id}/cover"
+    for data in (b"<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>", b"<html><script>alert(1)</script>",
+                 b"GIF89a" + b"g" * 100, b"", b"\xff\xd8", b"RIFF\x00\x00\x00\x00WAVEfmt "):
+        refused = await site.client.put(path, data=data, headers={**SAME_SITE, "Content-Type": "image/jpeg"})
+        assert refused.status == 400 and (await refused.json())["code"] == "not_image", data[:12]
+    huge = await site.client.put(path, data=JPEG + b"x" * (2 * 1024 * 1024), headers=SAME_SITE)
+    assert huge.status == 400 and (await huge.json())["code"] == "too_big"
+    assert cover_files(site) == [] and site.store.get_playlist_by_id(GUILD, mine.id).cover is None
+
+
+async def test_covers_are_for_members_and_changes_are_for_the_owner(site):
+    theirs, _ = site.store.save_playlist(GUILD, OTHER, "친구", "새벽", songs(1))
+    site.members[OTHER] = MemberInfo("친구", None)
+    await login(site)
+
+    for method in ("put", "delete"):
+        extra = {"data": JPEG} if method == "put" else {}
+        refused = await getattr(site.client, method)(f"/api/playlists/{theirs.id}/cover", headers=SAME_SITE, **extra)
+        assert refused.status == 403 and (await refused.json())["code"] == "not_owner"
+        outside = await getattr(site.client, method)(f"/api/playlists/{theirs.id}/cover", headers={}, **extra)
+        assert outside.status == 403
+    assert cover_files(site) == []
+
+    # 주인이 올린 표지: 멤버는 볼 수 있고, 로그아웃하면 볼 수 없다
+    name = f"{theirs.id}-0123456789ab.jpg"
+    folder = site.bot.config.data_dir / "covers"
+    folder.mkdir()
+    (folder / name).write_bytes(JPEG)
+    site.store.set_playlist_cover(GUILD, theirs.id, OTHER, name)
+    assert (await site.client.get(f"/covers/{name}")).status == 200
+    for bad in ("../bot.sqlite3", "..%2Fbot.sqlite3", f"{theirs.id}-0123456789ab.svg", "nope.jpg", name + ".tmp"):
+        assert (await site.client.get(f"/covers/{bad}")).status == 404, bad
+    await site.client.post("/auth/logout", headers=SAME_SITE)
+    assert (await site.client.get(f"/covers/{name}")).status == 401
+
+
+async def test_cover_files_do_not_outlive_their_playlist(site):
+    mine, _ = site.store.save_playlist(GUILD, OWNER, "에반", "드라이브", songs(1))
+    other, _ = site.store.save_playlist(GUILD, OWNER, "에반", "새벽", songs(2))
+    await login(site)
+    for playlist in (mine, other):
+        await site.client.put(f"/api/playlists/{playlist.id}/cover", data=JPEG, headers=SAME_SITE)
+    assert len(cover_files(site)) == 2
+
+    await site.client.delete(f"/api/playlists/{mine.id}", headers=SAME_SITE)  # 대시보드에서 지움
+    assert len(cover_files(site)) == 1 and cover_files(site)[0].startswith(f"{other.id}-")
+
+    # 디스코드에서 지운 플레이리스트의 표지는 다음에 대시보드가 켜질 때 치운다
+    site.store.delete_playlist(GUILD, other.id, OWNER)
+    (site.bot.config.data_dir / "covers" / "남의파일.txt").write_text("치워질 파일")
+    create_app(site.bot, oauth=site.oauth, member_lookup=site.lookup)
+    assert cover_files(site) == []
 
 
 # ---------------------------------------------------------------- 그 밖

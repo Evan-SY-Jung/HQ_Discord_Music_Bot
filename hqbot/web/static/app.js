@@ -37,7 +37,7 @@ function el(tag, attrs = {}, ...children) {
 const SVG = "http://www.w3.org/2000/svg";
 const ICONS = {
   music: [["path", { d: "M9 18V5l12-2v13" }], ["circle", { cx: 6, cy: 18, r: 3 }], ["circle", { cx: 18, cy: 16, r: 3 }]],
-  panel: [["rect", { x: 3, y: 3, width: 18, height: 18, rx: 2 }], ["path", { d: "M9 3v18" }]],
+  menu: [["path", { d: "M4 6h16" }], ["path", { d: "M4 12h16" }], ["path", { d: "M4 18h16" }]],
   home: [["path", { d: "M3 10.5 12 3l9 7.5V21H3z" }]],
   list: [
     ["path", { d: "M21 15V6" }], ["path", { d: "M18.5 18a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z" }],
@@ -52,6 +52,10 @@ const ICONS = {
   back: [["path", { d: "M19 12H5" }], ["path", { d: "m12 19-7-7 7-7" }]],
   pencil: [["path", { d: "M12 20h9" }], ["path", { d: "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" }]],
   close: [["path", { d: "M18 6 6 18" }], ["path", { d: "m6 6 12 12" }]],
+  link: [
+    ["path", { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }],
+    ["path", { d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" }],
+  ],
   check: [["path", { d: "M20 6 9 17l-5-5" }]],
   up: [
     ["path", { d: "M7 10v12" }],
@@ -149,10 +153,13 @@ const ERROR_TEXT = {
   not_owner: "내가 만든 플리만 고칠 수 있어요.",
   not_found: "플리를 찾을 수 없어요. 이미 지워졌을 수 있어요.",
   changed: "목록이 바뀌었어요. 새로 불러왔으니 다시 해 주세요.",
+  too_big: "사진이 너무 커요. 다른 사진을 골라 주세요.",
+  not_image: "JPG, PNG, WebP 사진만 올릴 수 있어요.",
 };
 
 function errorText(error) {
   if (error instanceof ApiError) return ERROR_TEXT[error.code] || error.message;
+  if (!(error instanceof TypeError && /fetch|network|load/i.test(error.message))) console.error(error);
   return "서버에 연결하지 못했어요. 잠시 뒤 다시 해 주세요.";
 }
 
@@ -190,6 +197,11 @@ async function handleAuthError(error) {
 
 // ---------------------------------------------------------------- 공통 조각
 
+// 올린 사진이 있으면 그것을, 없으면 담긴 곡의 표지를 쓴다
+function playlistCover(p, kind) {
+  return cover(p.cover ? [p.cover] : p.covers, kind);
+}
+
 function cover(images, kind) {
   const list = (images || []).slice(0, 4);
   if (list.length === 0) {
@@ -215,9 +227,8 @@ function avatar(name, image, small = false) {
 function brand() {
   return el(
     "a",
-    { class: "brand", href: "#/" },
-    el("span", { class: "brand-mark", "aria-hidden": "true" }, icon("music", 16, 2.6)),
-    el("span", { class: "brand-name", text: "HQ Music" }),
+    { class: "brand", href: "/", "aria-label": "muzip 홈" },
+    el("img", { class: "logo", src: "/static/logo.svg", alt: "muzip", width: 99, height: 30 }),
   );
 }
 
@@ -262,7 +273,8 @@ function setSideOpen(open) {
     }
   }
   applyShell();
-  const target = open ? document.querySelector("#sidebar .icon-btn") : document.querySelector("#topline .icon-btn");
+  renderSidebar();
+  const target = [...document.querySelectorAll("#sidebar .icon-btn, #topline .icon-btn")].find((b) => b.offsetParent !== null);
   if (target) target.focus();
 }
 
@@ -274,6 +286,7 @@ function applyShell() {
   const app = $("app");
   app.classList.toggle("gated", !isMember());
   app.classList.toggle("side-open", state.sideOpen && isMember());
+  app.classList.toggle("side-mini", !state.sideOpen && isMember());
 }
 
 function sideToggle(open) {
@@ -283,7 +296,7 @@ function sideToggle(open) {
       class: "icon-btn", type: "button", "aria-label": open ? "사이드바 닫기" : "사이드바 열기",
       "aria-expanded": open ? "true" : "false", onclick: () => setSideOpen(!open),
     },
-    icon("panel", 20),
+    icon("menu", 22),
   );
 }
 
@@ -298,6 +311,21 @@ function renderSidebar() {
     return;
   }
   const route = currentRoute();
+  if (!state.sideOpen) {
+    // 접힌 상태: 메뉴 버튼과 화면 아이콘만 세로로
+    const railItem = (href, name, label, active) =>
+      el("a", { class: `rail-item ${active ? "active" : ""}`, href, "aria-current": active ? "page" : null }, icon(name, 22), el("span", { text: label }));
+    side.replaceChildren(
+      el("div", { class: "side-head" }, sideToggle(false)),
+      el(
+        "nav",
+        { class: "rail", "aria-label": "화면" },
+        railItem("/", "home", "홈", route.page === "home"),
+        railItem("/mine", "list", "내 플리", route.page === "mine"),
+      ),
+    );
+    return;
+  }
   const navItem = (href, name, label, active) =>
     el("a", { class: `nav-item ${active ? "active" : ""}`, href, "aria-current": active ? "page" : null }, icon(name, 18), label);
 
@@ -310,8 +338,8 @@ function renderSidebar() {
       ? list.map((p) =>
           el(
             "a",
-            { class: `side-item ${route.id === p.id ? "active" : ""}`, href: `#/playlist/${p.id}` },
-            cover(p.covers, "side-cover"),
+            { class: `side-item ${route.id === p.id ? "active" : ""}`, href: `/playlist/${p.id}` },
+            playlistCover(p, "side-cover"),
             el(
               "span",
               { class: "side-text" },
@@ -324,12 +352,12 @@ function renderSidebar() {
   }
 
   side.replaceChildren(
-    el("div", { class: "side-head" }, brand(), sideToggle(true)),
+    el("div", { class: "side-head" }, sideToggle(true), brand()),
     el(
       "nav",
       { class: "nav", "aria-label": "화면" },
-      navItem("#/", "home", "홈", route.page === "home"),
-      navItem("#/mine", "list", "내 플리", route.page === "mine"),
+      navItem("/", "home", "홈", route.page === "home"),
+      navItem("/mine", "list", "내 플리", route.page === "mine"),
     ),
     el(
       "div",
@@ -350,24 +378,28 @@ function renderSidebar() {
 
 // ---------------------------------------------------------------- 로그인 안내
 
-function gate(title, message, action) {
+function gate(...children) {
   return el(
     "section",
     { class: "gate" },
-    el("span", { class: "brand-mark", "aria-hidden": "true" }, icon("music", 26, 2.4)),
-    el("h1", { text: title }),
-    el("p", { text: message }),
-    action,
+    el("img", { class: "gate-logo", src: "/static/logo.svg", alt: "muzip", width: 184, height: 56 }),
+    ...children,
   );
 }
 
 function renderLoginGate() {
-  const guild = state.me && state.me.guild && state.me.guild.name;
+  // 로그인하면 보려던 화면으로 돌아온다
+  const next = location.pathname === "/" ? "" : `?next=${encodeURIComponent(location.pathname)}`;
   $("content").replaceChildren(
     gate(
-      "서버 멤버 전용 대시보드",
-      `${guild ? `'${guild}'` : "이 서버"} 멤버만 볼 수 있어요. 디스코드로 로그인해 주세요.`,
-      el("a", { class: "btn go", href: "/auth/login", text: "디스코드로 로그인" }),
+      el("h1", { class: "sr-only", text: "muzip 로그인" }),
+      el(
+        "a",
+        { class: "btn discord", href: `/auth/login${next}` },
+        // 디스코드 아이콘은 서버에 공식 파일을 넣어 두었을 때만 보인다
+        state.me && state.me.discord_mark ? el("img", { src: "/static/discord-mark.svg", alt: "", width: 22, height: 22 }) : null,
+        "Discord로 로그인",
+      ),
     ),
   );
 }
@@ -376,8 +408,10 @@ function renderNotMember() {
   const guild = state.me.guild && state.me.guild.name;
   $("content").replaceChildren(
     gate(
-      "서버 멤버만 이용할 수 있어요",
-      `${state.me.user.name} 님은 ${guild ? `'${guild}'` : "이 서버"} 멤버가 아니에요. 다른 계정이라면 로그아웃한 뒤 다시 로그인해 주세요.`,
+      el("h1", { text: "서버 멤버만 이용할 수 있어요" }),
+      el("p", {
+        text: `${state.me.user.name} 님은 ${guild ? `'${guild}'` : "이 서버"} 멤버가 아니에요. 다른 계정이라면 로그아웃한 뒤 다시 로그인해 주세요.`,
+      }),
       el("button", { class: "btn ghost", type: "button", onclick: logout, text: "로그아웃" }),
     ),
   );
@@ -398,8 +432,8 @@ function voteCount(kind, count) {
 function homeCard(p) {
   return el(
     "a",
-    { class: "card", href: `#/playlist/${p.id}` },
-    cover(p.covers, "card-cover"),
+    { class: "card", href: `/playlist/${p.id}` },
+    playlistCover(p, "card-cover"),
     el(
       "span",
       { class: "card-body" },
@@ -459,11 +493,11 @@ function renderHome() {
 // ---------------------------------------------------------------- 내 플리
 
 function mineCard(p) {
-  const link = `#/playlist/${p.id}`;
+  const link = `/playlist/${p.id}`;
   return el(
     "div",
     { class: "card" },
-    el("a", { href: link, "aria-label": `${p.name} 열기`, tabindex: "-1" }, cover(p.covers, "card-cover")),
+    el("a", { href: link, "aria-label": `${p.name} 열기`, tabindex: "-1" }, playlistCover(p, "card-cover")),
     el(
       "div",
       { class: "card-body" },
@@ -586,17 +620,25 @@ function showPlaylist(p) {
   shownPlaylist = p;
   const content = $("content");
   content.className = "content tight";
+  const art = p.cover ? [p.cover] : p.covers;
   $("banner").replaceChildren(
-    p.covers.length
-      ? el("div", { class: "banner-art" }, p.covers.map((src) => el("img", { src, alt: "", referrerpolicy: "no-referrer" })))
-      : "",
+    art.length ? el("div", { class: "banner-art" }, art.map((src) => el("img", { src, alt: "", referrerpolicy: "no-referrer" }))) : "",
   );
+  const roundButton = (name, label, onclick) =>
+    el("button", { class: "round-btn", type: "button", "aria-label": label, onclick }, icon(name, 18));
   content.replaceChildren(
-    el("a", { class: "back", href: p.mine ? "#/mine" : "#/" }, icon("back", 18, 2.2), p.mine ? "내 플리" : "홈"),
+    el("a", { class: "back", href: p.mine ? "/mine" : "/" }, icon("back", 18, 2.2), p.mine ? "내 플리" : "홈"),
     el(
       "section",
       { class: "hero" },
-      cover(p.covers, "hero-cover"),
+      el(
+        "div",
+        { class: "hero-art" },
+        playlistCover(p, "hero-cover"),
+        p.mine
+          ? el("button", { class: "art-edit", type: "button", "aria-label": "썸네일 수정", onclick: () => openCover(p) }, icon("pencil", 18, 2.2))
+          : null,
+      ),
       el(
         "div",
         { class: "hero-text" },
@@ -607,9 +649,13 @@ function showPlaylist(p) {
           { class: "hero-meta" },
           el("span", { class: "owner" }, avatar(p.owner.name, null, true), el("span", { class: "owner-name", text: p.owner.name || "알 수 없음" })),
           el("span", { text: countAndTime(p) }),
-          p.mine
-            ? el("button", { class: "round-btn", type: "button", "aria-label": "제목, 설명 수정", onclick: () => openEditor(p) }, icon("pencil", 18))
-            : null,
+          el(
+            "span",
+            { class: "hero-actions" },
+            p.mine ? roundButton("pencil", "제목, 설명 수정", () => openEditor(p)) : null,
+            roundButton("link", "플리 링크 복사", () => copyLink(p)),
+            p.mine ? roundButton("trash", "플리 삭제", () => openDelete(p)) : null,
+          ),
         ),
       ),
     ),
@@ -622,7 +668,17 @@ function showPlaylist(p) {
         : el("p", { class: "empty", text: "이 플리에는 노래가 아직 없어요" }),
     ),
   );
-  document.title = `${p.name} · HQ Music`;
+  document.title = `${p.name} · muzip`;
+}
+
+async function copyLink(p) {
+  const url = `${location.origin}/playlist/${p.id}`;
+  try {
+    await navigator.clipboard.writeText(url);
+    toast("링크를 복사했어요");
+  } catch {
+    toast("복사하지 못했어요. 주소창의 주소를 복사해 주세요.");
+  }
 }
 
 async function renderPlaylist(id) {
@@ -637,7 +693,7 @@ async function renderPlaylist(id) {
     shownPlaylist = null;
     $("banner").replaceChildren();
     $("content").replaceChildren(
-      el("a", { class: "back", href: "#/" }, icon("back", 18, 2.2), "홈"),
+      el("a", { class: "back", href: "/" }, icon("back", 18, 2.2), "홈"),
       el("p", { class: "empty", text: errorText(error) }),
     );
     return;
@@ -688,14 +744,14 @@ function openEditor(playlist) {
     placeholder: "예: 출근길 드라이브", "aria-describedby": "editor-error",
   });
   const desc = el("textarea", { class: "input", maxlength: DESCRIPTION_MAX, rows: 3, placeholder: "어떤 플리인지 짧게 적어 주세요" });
-  const go = el("button", { class: "btn go", type: "submit", text: editing ? "저장할게요" : "만들게요" });
+  const confirm = el("button", { class: "btn go", type: "submit", text: editing ? "저장할게요" : "만들게요" });
   title.value = editing ? playlist.name : "";
   desc.value = editing ? playlist.description || "" : "";
 
   const refresh = () => {
     titleCount.textContent = `${title.value.length}/${NAME_MAX}`;
     descCount.textContent = `${desc.value.length}/${DESCRIPTION_MAX}`;
-    go.disabled = busy || title.value.trim() === "";
+    confirm.disabled = busy || title.value.trim() === "";
   };
   title.addEventListener("input", () => {
     problem.textContent = "";
@@ -718,7 +774,7 @@ function openEditor(playlist) {
       shownPlaylist = saved;
       await loadPlaylists();
       if (currentRoute().id === saved.id) render();
-      else location.hash = `#/playlist/${saved.id}`;
+      else go(`/playlist/${saved.id}`);
     } catch (error) {
       if (await handleAuthError(error)) return;
       busy = false;
@@ -766,7 +822,7 @@ function openEditor(playlist) {
         "div",
         { class: "modal-actions" },
         el("button", { class: "btn ghost", type: "button", onclick: closeModal, text: "안 할래요" }),
-        go,
+        confirm,
       ),
     ),
   );
@@ -774,16 +830,105 @@ function openEditor(playlist) {
   title.focus();
 }
 
+// 썸네일 바꾸기: 고른 사진을 가운데 정사각형으로 잘라 줄인 뒤 올린다
+const COVER_SIZE = 640;
+
+function openCover(playlist) {
+  let busy = false;
+  let chosen = null;
+  const canvas = el("canvas", { width: COVER_SIZE, height: COVER_SIZE, role: "img", "aria-label": "고른 사진 미리 보기" });
+  const frame = el("div", { class: "cover-frame" }, playlistCover(playlist, "cover-now"));
+  const problem = el("p", { class: "field-error", role: "alert" });
+  const picker = el("input", { class: "sr-only", type: "file", accept: "image/*", tabindex: "-1", "aria-hidden": "true" });
+  const pick = el("button", { class: "btn ghost", type: "button", onclick: () => picker.click(), text: "사진 고르기" });
+  const save = el("button", { class: "btn go", type: "submit", text: "바꿀게요", disabled: true });
+  const reset = playlist.cover
+    ? el("button", { class: "text-btn", type: "button", text: "기본 표지로 되돌리기" })
+    : null;
+  const refresh = () => {
+    save.disabled = busy || chosen === null;
+    pick.disabled = busy;
+    if (reset) reset.disabled = busy;
+  };
+
+  picker.addEventListener("change", async () => {
+    const file = picker.files && picker.files[0];
+    picker.value = "";
+    if (!file) return;
+    problem.textContent = "";
+    try {
+      const bitmap = await createImageBitmap(file);
+      const side = Math.min(bitmap.width, bitmap.height);
+      const context = canvas.getContext("2d");
+      context.fillStyle = "#18181a"; // 투명한 사진의 빈 곳
+      context.fillRect(0, 0, COVER_SIZE, COVER_SIZE);
+      context.drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side, 0, 0, COVER_SIZE, COVER_SIZE);
+      bitmap.close();
+      chosen = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.88));
+      if (!chosen) throw new Error("사진을 만들지 못함");
+      frame.replaceChildren(canvas);
+    } catch {
+      chosen = null;
+      problem.textContent = "이 사진은 열 수 없어요. JPG나 PNG 사진을 골라 주세요.";
+    }
+    refresh();
+  });
+
+  const send = async (request) => {
+    if (busy) return;
+    busy = true;
+    refresh();
+    try {
+      const updated = await request();
+      closeModal();
+      shownPlaylist = updated;
+      await loadPlaylists();
+      render();
+    } catch (error) {
+      if (await handleAuthError(error)) return;
+      busy = false;
+      refresh();
+      problem.textContent = errorText(error);
+    }
+  };
+  const path = `/api/playlists/${playlist.id}/cover`;
+  if (reset) reset.addEventListener("click", () => send(() => api(path, { method: "DELETE" })));
+
+  openModal(
+    "cover-heading",
+    el(
+      "form",
+      {
+        class: "modal-body", novalidate: true,
+        onsubmit: (event) => {
+          event.preventDefault();
+          if (chosen) send(() => api(path, { method: "PUT", body: chosen, headers: { "Content-Type": "image/jpeg" } }));
+        },
+      },
+      el("h2", { id: "cover-heading", text: "썸네일 바꾸기" }),
+      frame,
+      el("div", { class: "cover-pick" }, pick, reset, picker, problem),
+      el(
+        "div",
+        { class: "modal-actions" },
+        el("button", { class: "btn ghost", type: "button", onclick: closeModal, text: "안 할래요" }),
+        save,
+      ),
+    ),
+  );
+  pick.focus();
+}
+
 function openDelete(playlist) {
   let busy = false;
   const typed = el("input", {
     class: "input", autocomplete: "off", placeholder: playlist.name, "aria-label": "플리 제목 입력", "aria-describedby": "delete-text",
   });
-  const go = el("button", { class: "btn danger", type: "submit", text: "삭제할래요", disabled: true });
+  const confirm = el("button", { class: "btn danger", type: "submit", text: "삭제할래요", disabled: true });
   const refresh = () => {
     const match = same(typed.value, playlist.name);
     typed.classList.toggle("match", match);
-    go.disabled = busy || !match;
+    confirm.disabled = busy || !match;
   };
   typed.addEventListener("input", refresh);
 
@@ -808,7 +953,7 @@ function openDelete(playlist) {
     openDeleted(playlist.name);
     if (currentRoute().id === playlist.id) {
       keepModal = true; // 화면을 옮겨도 "삭제했어요" 팝업은 남긴다
-      location.hash = "#/mine";
+      go("/mine");
     } else {
       render();
     }
@@ -836,7 +981,7 @@ function openDelete(playlist) {
         "div",
         { class: "modal-actions" },
         el("button", { class: "btn ghost", type: "button", onclick: closeModal, text: "안 할래요" }),
-        go,
+        confirm,
       ),
     ),
   );
@@ -861,11 +1006,28 @@ function openDeleted(name) {
 // ---------------------------------------------------------------- 흐름
 
 function currentRoute() {
-  const hash = location.hash;
-  const match = hash.match(/^#\/playlist\/(\d{1,15})$/);
+  const path = location.pathname;
+  const match = path.match(/^\/playlist\/(\d{1,15})$/);
   if (match) return { page: "playlist", id: Number(match[1]) };
-  if (hash === "#/mine") return { page: "mine", id: null };
+  if (path === "/mine") return { page: "mine", id: null };
   return { page: "home", id: null };
+}
+
+let keepModal = false;
+
+function routeChanged() {
+  if (!keepModal) closeModal();
+  keepModal = false;
+  if (NARROW.matches && state.sideOpen) state.sideOpen = false; // 좁은 화면에서는 이동하면 메뉴를 접는다
+  render();
+  $("content").focus({ preventScroll: true });
+  window.scrollTo(0, 0);
+}
+
+// 주소를 바꾸고(새로고침 없이) 그 화면을 그린다
+function go(path) {
+  if (path !== location.pathname) history.pushState(null, "", path);
+  routeChanged();
 }
 
 async function loadMe() {
@@ -887,7 +1049,7 @@ function render() {
   applyShell();
   renderTopline();
   renderSidebar();
-  document.title = "HQ Music";
+  document.title = "muzip";
   const route = currentRoute();
   if (route.page !== "playlist") $("banner").replaceChildren();
   const me = state.me;
@@ -911,8 +1073,7 @@ async function logout() {
   } catch {
     state.me = { logged_in: false, guild: null };
   }
-  if (location.hash && location.hash !== "#/") location.hash = "#/";
-  else render();
+  go("/");
 }
 
 function showLoginProblem() {
@@ -924,10 +1085,13 @@ function showLoginProblem() {
     not_ready: "봇이 아직 시작하는 중이에요. 잠시 뒤 다시 로그인해 주세요.",
   };
   if (messages[problem]) toast(messages[problem]);
-  history.replaceState(null, "", location.pathname + location.hash);
+  history.replaceState(null, "", location.pathname);
 }
 
 async function start() {
+  // 예전 방식의 주소(샵 기호 뒤에 화면 이름)로 들어오면 새 주소로 바꿔 준다
+  const old = location.hash.match(/^#(\/(?:mine|playlist\/\d{1,15})?)$/);
+  if (old) history.replaceState(null, "", old[1] + location.search);
   showLoginProblem();
   try {
     await loadMe();
@@ -939,19 +1103,22 @@ async function start() {
   render();
   if (isMember()) {
     await loadPlaylists();
-    render();
+    // 플리 화면은 이미 자기 내용을 받아 그렸으므로 사이드바만 채운다
+    if (currentRoute().page === "playlist") renderSidebar();
+    else render();
   }
 }
 
-let keepModal = false;
+window.addEventListener("popstate", routeChanged);
 
-window.addEventListener("hashchange", () => {
-  if (!keepModal) closeModal();
-  keepModal = false;
-  if (NARROW.matches && state.sideOpen) state.sideOpen = false; // 좁은 화면에서는 이동하면 메뉴를 접는다
-  render();
-  $("content").focus({ preventScroll: true });
-  window.scrollTo(0, 0);
+// 사이트 안의 링크는 새로고침 없이 이동한다
+document.addEventListener("click", (event) => {
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
+  if (!link || link.target || link.origin !== location.origin) return;
+  if (link.pathname.startsWith("/auth/") || link.pathname.startsWith("/static/") || link.pathname.startsWith("/covers/")) return;
+  event.preventDefault();
+  go(link.pathname);
 });
 
 $("backdrop").addEventListener("click", () => setSideOpen(false));

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
 import secrets
 import time
 from contextlib import contextmanager
@@ -35,11 +37,18 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).parent / "static"
+# 로그인 버튼에 넣을 디스코드 아이콘. 디스코드가 배포하는 공식 파일을 이 자리에 두면 버튼에 나타난다.
+DISCORD_MARK = STATIC_DIR / "discord-mark.svg"
 SESSION_COOKIE = "hq_session"
 STATE_COOKIE = "hq_oauth_state"
 MEMBER_RECHECK_SECONDS = 10 * 60  # 서버를 나간 사람은 이 시간 안에 접근이 막힌다
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
-MAX_BODY_BYTES = 64 * 1024  # 대시보드가 받는 요청은 짧은 글자뿐이다
+MAX_BODY_BYTES = 64 * 1024  # 표지 사진을 뺀 나머지 요청은 짧은 글자뿐이다
+MAX_COVER_BYTES = 2 * 1024 * 1024  # 화면에서 줄여서 보내므로 보통 100KB 안팎이다
+COVER_NAME = re.compile(r"\d{1,18}-[0-9a-f]{12}\.(?:jpg|png|webp)")
+COVER_TYPES = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
+PAGE_PATH = re.compile(r"/(?:mine|playlist/\d{1,15})?")  # 로그인 뒤 돌아갈 수 있는 화면
+NEXT_COOKIE = "hq_next"
 FONT_STYLES = "https://fonts.googleapis.com"
 FONT_FILES = "https://fonts.gstatic.com"
 
@@ -102,6 +111,8 @@ class Dashboard:
         self.secure = (bot.config.dashboard_url or "").startswith("https://")
         parts = urlsplit(bot.config.dashboard_url or "")
         self.origin = f"{parts.scheme}://{parts.netloc}"
+        self.covers_dir = Path(bot.config.data_dir) / "covers"
+        self.sweep_covers()
 
     # ------------------------------------------------------------- helpers
 
@@ -154,6 +165,7 @@ class Dashboard:
             "likes": playlist.likes,
             "dislikes": playlist.dislikes,
             "covers": covers,
+            "cover": f"/covers/{playlist.cover}" if playlist.cover else None,
         }
 
     @staticmethod
@@ -182,6 +194,12 @@ class Dashboard:
         # 만든 주소를 그대로 보낸다(aiohttp 가 다시 정리하면서 인코딩을 바꾸지 않도록).
         response = web.HTTPFound(URL(self.oauth.authorize_url(state), encoded=True))
         self._set_cookie(response, STATE_COOKIE, state, max_age=600, path="/auth")
+        # 로그인 전에 보려던 화면. 이 사이트의 정해진 화면 주소만 받는다(다른 사이트로 보내는 데 쓰이지 않도록).
+        wanted = request.query.get("next", "")
+        if PAGE_PATH.fullmatch(wanted) and wanted != "/":
+            self._set_cookie(response, NEXT_COOKIE, wanted, max_age=600, path="/auth")
+        else:
+            response.del_cookie(NEXT_COOKIE, path="/auth")
         return response
 
     async def callback(self, request: web.Request) -> web.StreamResponse:
@@ -211,13 +229,15 @@ class Dashboard:
             user_id, user_name, display, info.avatar_url if info else avatar_url(user), info is not None
         )
         log.info("대시보드 로그인: %s (%s)%s", display, user_id, "" if info else " — 서버 멤버 아님")
-        response = self._finish_login(None)
+        wanted = request.cookies.get(NEXT_COOKIE, "")
+        response = self._finish_login(None, wanted if PAGE_PATH.fullmatch(wanted) else "/")
         self._set_cookie(response, SESSION_COOKIE, token, max_age=30 * 24 * 3600)
         return response
 
-    def _finish_login(self, problem: str | None) -> web.HTTPFound:
-        response = web.HTTPFound("/" if problem is None else f"/?login={problem}")
+    def _finish_login(self, problem: str | None, page: str = "/") -> web.HTTPFound:
+        response = web.HTTPFound(page if problem is None else f"/?login={problem}")
         response.del_cookie(STATE_COOKIE, path="/auth")
+        response.del_cookie(NEXT_COOKIE, path="/auth")
         return response
 
     async def logout(self, request: web.Request) -> web.StreamResponse:
@@ -231,7 +251,9 @@ class Dashboard:
     async def me(self, request: web.Request) -> web.StreamResponse:
         _, session = await self.session(request)
         if session is None:
-            return web.json_response({"logged_in": False, "guild": self.guild_info()})
+            return web.json_response(
+                {"logged_in": False, "guild": self.guild_info(), "discord_mark": DISCORD_MARK.is_file()}
+            )
         return web.json_response(
             {
                 "logged_in": True,
@@ -313,8 +335,89 @@ class Dashboard:
         with playlist_errors():
             # 대시보드에서는 서버 관리자라도 남의 플레이리스트를 지울 수 없다.
             playlist = self.store.delete_playlist(self.guild_id, playlist_id, viewer.user_id)
+        self.remove_cover_file(playlist.cover)
         log.info("대시보드: %s 님이 플레이리스트 '%s' 을(를) 지움", viewer.display_name, playlist.name)
         return web.Response(status=204)
+
+    # ------------------------------------------------------------- covers
+
+    def remove_cover_file(self, name: str | None) -> None:
+        if name and COVER_NAME.fullmatch(name):
+            (self.covers_dir / name).unlink(missing_ok=True)
+
+    def sweep_covers(self) -> None:
+        """어느 플레이리스트도 쓰지 않는 표지 파일을 지운다(디스코드에서 플레이리스트를 지운 경우 등)."""
+        if not self.covers_dir.is_dir():
+            return
+        used = self.store.cover_files()
+        for path in self.covers_dir.iterdir():
+            if path.is_file() and path.name not in used:
+                path.unlink(missing_ok=True)
+
+    @staticmethod
+    def image_extension(data: bytes) -> str | None:
+        """파일 앞부분으로 사진 종류를 알아낸다. 보낸 쪽이 적은 종류는 믿지 않는다."""
+        if data[:3] == b"\xff\xd8\xff":
+            return "jpg"
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            return "png"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "webp"
+        return None
+
+    async def upload_cover(self, request: web.Request) -> web.StreamResponse:
+        viewer = await self.member_session(request)
+        playlist_id = self._number(request, "playlist_id")
+        with playlist_errors():
+            self.store.own_playlist(self.guild_id, playlist_id, viewer.user_id)  # 받기 전에 권한부터 본다
+        too_big = json_error(400, "사진이 너무 큽니다.", "too_big")
+        if request.content_length is not None and request.content_length > MAX_COVER_BYTES:
+            raise too_big
+        chunks: list[bytes] = []
+        size = 0
+        async for chunk in request.content.iter_chunked(64 * 1024):
+            size += len(chunk)
+            if size > MAX_COVER_BYTES:
+                raise too_big
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        extension = self.image_extension(data)
+        if extension is None:
+            raise json_error(400, "JPG, PNG, WebP 사진만 올릴 수 있습니다.", "not_image")
+
+        name = f"{playlist_id}-{secrets.token_hex(6)}.{extension}"
+        self.covers_dir.mkdir(parents=True, exist_ok=True)
+        temporary = self.covers_dir / f".{name}.tmp"
+        temporary.write_bytes(data)
+        os.replace(temporary, self.covers_dir / name)
+        try:
+            with playlist_errors():
+                playlist, old = self.store.set_playlist_cover(self.guild_id, playlist_id, viewer.user_id, name)
+        except web.HTTPException:
+            self.remove_cover_file(name)
+            raise
+        self.remove_cover_file(old)
+        return web.json_response(self.detail_json(playlist, viewer))
+
+    async def reset_cover(self, request: web.Request) -> web.StreamResponse:
+        viewer = await self.member_session(request)
+        playlist_id = self._number(request, "playlist_id")
+        with playlist_errors():
+            playlist, old = self.store.set_playlist_cover(self.guild_id, playlist_id, viewer.user_id, None)
+        self.remove_cover_file(old)
+        return web.json_response(self.detail_json(playlist, viewer))
+
+    async def cover_file(self, request: web.Request) -> web.StreamResponse:
+        await self.member_session(request)  # 표지도 서버 멤버만 볼 수 있다
+        name = request.match_info["name"]
+        path = self.covers_dir / name
+        if not COVER_NAME.fullmatch(name) or not path.is_file():
+            raise web.HTTPNotFound
+        response = web.FileResponse(path)
+        response.content_type = COVER_TYPES[name.rsplit(".", 1)[1]]
+        # 사진을 바꾸면 파일 이름이 바뀌므로 오래 기억해도 된다.
+        response.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+        return response
 
     async def remove_track(self, request: web.Request) -> web.StreamResponse:
         viewer = await self.member_session(request)
@@ -405,6 +508,9 @@ def create_app(
 
     app = web.Application(middlewares=[security_middleware(dashboard.origin)], client_max_size=MAX_BODY_BYTES)
     app.router.add_get("/", dashboard.index)
+    app.router.add_get("/mine", dashboard.index)
+    app.router.add_get("/playlist/{playlist_id:\\d{1,15}}", dashboard.index)
+    app.router.add_get("/covers/{name}", dashboard.cover_file)
     app.router.add_get("/auth/login", dashboard.login)
     app.router.add_get("/auth/callback", dashboard.callback)
     app.router.add_post("/auth/logout", dashboard.logout)
@@ -415,5 +521,7 @@ def create_app(
     app.router.add_patch("/api/playlists/{playlist_id}", dashboard.update_playlist)
     app.router.add_delete("/api/playlists/{playlist_id}", dashboard.delete_playlist)
     app.router.add_delete("/api/playlists/{playlist_id}/tracks/{position}", dashboard.remove_track)
+    app.router.add_put("/api/playlists/{playlist_id}/cover", dashboard.upload_cover)
+    app.router.add_delete("/api/playlists/{playlist_id}/cover", dashboard.reset_cover)
     app.router.add_static("/static/", STATIC_DIR, append_version=True)
     return app
