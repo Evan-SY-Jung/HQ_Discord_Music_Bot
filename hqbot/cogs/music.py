@@ -13,6 +13,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from .. import ui
+from ..incident import Reporter, report
 from ..models import LoopMode, Track, format_duration
 from ..player import GuildPlayer, humans_in
 from ..quality import PlaybackPlan
@@ -75,6 +76,46 @@ class Music(commands.Cog):
         self._now_playing: dict[int, discord.Message] = {}
         self._background: set[asyncio.Task] = set()
 
+    async def cog_load(self):
+        if getattr(self.bot.config, "youtube_chrome_audio", False):
+            try:
+                self.bot.hq_incidents = Reporter(self.bot)
+            except (OSError, sqlite3.Error):
+                log.warning("HQ_RECOVERY event=outbox_offline")
+
+    async def cog_unload(self):
+        reporter = getattr(self.bot, "hq_incidents", None)
+        if reporter:
+            self.bot.hq_incidents = None
+            await reporter.close()
+
+    def _gateway(self, event):
+        for p in tuple(self.bot.players._players.values()):
+            if p.link.enabled and (p.current or p.queue):
+                if event == "gateway_down":
+                    if getattr(p, "gateway_lost", False):
+                        continue
+                    p.gateway_lost = True
+                elif getattr(p, "gateway_lost", False):
+                    p.gateway_lost = False
+                    if p.voice and not p.voice.is_connected():
+                        p.link.loss("gateway")
+                else:
+                    continue
+                report(p, event, "gateway")
+
+    @commands.Cog.listener()
+    async def on_disconnect(self):
+        self._gateway("gateway_down")
+
+    @commands.Cog.listener()
+    async def on_resumed(self):
+        self._gateway("gateway_up")
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        self._gateway("gateway_up")
+
     # ------------------------------------------------------------- helpers
 
     def _in_panel_channel(self, guild_id: int | None, channel_id: int | None) -> bool:
@@ -104,6 +145,8 @@ class Music(commands.Cog):
             raise SourceError(f"{channel.mention} 채널에 들어가거나 말할 권한이 봇에 없습니다.")
 
         player = self.bot.players.get(guild.id)
+        if player and player.link.pending and player.channel != channel:
+            raise SourceError("기존 음성 채널을 복구하고 있어요. 잠시 후 다시 시도해 주세요.")
         needs_move = bool(player and player.channel and player.channel != channel)
         if needs_move and player.is_playing and humans_in(player.channel) > 0:  # type: ignore[union-attr]
             raise SourceError(f"지금 {player.channel.mention} 채널에서 사용 중입니다.")  # type: ignore[union-attr]
@@ -581,6 +624,16 @@ class Music(commands.Cog):
         if player is None:
             return
         if self.bot.user and member.id == self.bot.user.id:
+            if player.link.enabled:
+                if after.channel is None:
+                    vc = member.guild.voice_client or player.voice
+                    local = (getattr(vc, "local_leave", False) or getattr(vc, "leave_expected", False)
+                             or getattr(getattr(vc, "_connection", None), "_expecting_disconnect", False))
+                    player.link.loss("voice_none", external=not local)
+                else:
+                    player.link.moved(after.channel)
+                    player.on_listeners_changed()
+                return
             if after.channel is None:
                 task = asyncio.create_task(self._confirm_disconnect(player))
                 self._background.add(task)

@@ -100,12 +100,17 @@ class Resolver:
             # 제목을 알기 위해 지금 음원을 준비하고, 재생할 때 다시 받지 않도록 넣어 둔다.
             url = f"https://www.youtube.com/watch?v={item.value}"
             try:
+                before = getattr(self._youtube, "hq_hold", None)
                 info = await asyncio.to_thread(self._youtube.fetch, url)
             except SessionUnavailableError:
                 if not self._config.youtube_recovery_seconds:
                     raise
                 # 로그인 대기 중에도 검증된 영상 ID만 대기열에 남긴다.
-                return Resolved([Track(title=item.value, video_id=item.value)])
+                failed = Track(title=item.value, video_id=item.value)
+                hold = getattr(self._youtube, "hq_hold", None)
+                if isinstance(hold, tuple) and len(hold) == 3 and hold[0] == "network" and hold != before:
+                    failed.extra["network_origin"] = (hold[1], "audio")
+                return Resolved([failed])
             track = Track(
                 title=info.title or "제목 없음",
                 artist=info.uploader,

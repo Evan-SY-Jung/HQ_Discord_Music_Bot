@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import random
 import sqlite3
@@ -16,6 +17,8 @@ import discord
 from .models import LoopMode, StreamInfo, Track
 from .quality import PlaybackPlan, ffmpeg_kwargs, plan_playback
 from .sources import SessionUnavailableError, SourceError
+from .incident import report, request_failure, token
+from .voice_recovery import ObservedVoice, VoiceRecovery
 
 if TYPE_CHECKING:
     from .bot import HQBot
@@ -76,6 +79,11 @@ class GuildPlayer:
         self._prefetch_task: asyncio.Task | None = None
         self._closed = False
         self._auth_wait = False
+        self._voice_wait = False
+        self._last_snapshot = None
+        self._attempt_serial = 0
+        self.incident_id = token()
+        self.link = VoiceRecovery(self)
         self._prefetch_notice: Track | None = None
 
     # ------------------------------------------------------------ properties
@@ -114,6 +122,9 @@ class GuildPlayer:
         """대기열에 곡을 넣고 실제로 들어간 곡 수를 돌려준다."""
         room = self.bot.config.max_queue_size - len(self.queue)
         accepted = tracks[: max(0, room)]
+        for item in accepted:
+            if item.origin == "playlist" and item.video_id:
+                item.extra["youtube_playlist"] = True
         if not accepted:
             return 0
         if front:
@@ -132,7 +143,12 @@ class GuildPlayer:
         if self.current is None:
             return False
         self._skip_requested = True
-        self._finish_auth_wait()
+        if self.link.pending and self.queue:
+            self._auth_wait = False
+            self._voice_wait = True
+            self._save_auth_wait()
+        else:
+            self._finish_auth_wait()
         self._wake.set()
         if self.is_playing:
             self.voice.stop()  # type: ignore[union-attr]
@@ -142,6 +158,9 @@ class GuildPlayer:
         """대기열을 비우고 재생을 멈춘다(음성 채널에는 남는다)."""
         self.queue.clear()
         self._finish_auth_wait()
+        if self.link.pending:
+            report(self, "cancel", "control", "manual")
+            self.link.veto = "manual"
         self._stop_requested = True
         self._skip_requested = True
         self._wake.set()
@@ -266,6 +285,7 @@ class GuildPlayer:
         if self._closed:
             return
         self._closed = True
+        self.link.cancel()
         self.queue.clear()
         for task in (self._task, self._alone_task, self._prefetch_task):
             if task and not task.done() and task is not asyncio.current_task():
@@ -311,7 +331,7 @@ class GuildPlayer:
                     return
                 await self._play(track)
         except SessionUnavailableError:
-            log.info("[%s] 유튜브 로그인 복구 대기 시간이 지나 나갑니다", self.guild.name)
+            log.info("[%s] 음원 복구 대기 시간이 지나 나갑니다", self.guild.name)
             self.bot.players.schedule_destroy(self.guild.id, reason="idle")
         except asyncio.CancelledError:
             raise
@@ -360,6 +380,71 @@ class GuildPlayer:
                 self._notify()
                 return
 
+    async def _replace_unavailable(self, track: Track) -> StreamInfo:
+        """Already inside the per-track lock. Try one other ID without enqueuing a second item."""
+        def canceled():
+            return self._closed or (self.current is track and self._skip_requested)
+
+        if canceled():
+            raise SourceError("곡을 건너뛰었습니다.")
+        from .sources import playlist_match  # part of the installed Chrome runtime
+        candidate = playlist_match.confirmed(track)
+        if candidate is None:
+            candidate = await self._request(track, "search", self.bot.youtube.search_alternative, track)
+        if candidate is None:
+            log.info("플리 대체 result=no_match")
+            raise SourceError("원본을 재생할 수 없고 가수·제목·길이가 일치하는 음원을 찾지 못했습니다.")
+        if canceled():
+            raise SourceError("곡을 건너뛰었습니다.")
+        info = await self._request(track, "replacement", self.bot.youtube.fetch_alternative, candidate.video_id)
+        if canceled() or not playlist_match.accepts(track, candidate, info):
+            log.info("플리 대체 result=not_verified")
+            raise SourceError("대체 음원이 원곡과 일치하는지 확인할 수 없습니다.")
+        # Only change the in-memory entry after both catalogue and actual media checks.
+        # The original YouTube playlist and the saved playlist in SQLite stay intact.
+        track.extra["replaced_from"] = track.video_id
+        track.video_id = info.video_id
+        track.duration = info.duration
+        track.thumbnail = info.thumbnail
+        log.info("플리 대체 result=ok method=%s format=%s", candidate.method, info.format_id)
+        return info
+
+    async def _request(self, track, stage, func, *args):
+        before = getattr(self.bot.youtube, "hq_hold", None)
+        try:
+            return await asyncio.to_thread(func, *args)
+        except SessionUnavailableError as exc:
+            hold = getattr(self.bot.youtube, "hq_hold", None)
+            if isinstance(hold, tuple) and len(hold) == 3 and hold[0] == "network" and hold != before:
+                track.extra["network_origin"] = (hold[1], stage)
+                track.extra["network_why"] = request_failure(exc, stage)
+            raise
+
+    def _network_hold(self, track, count, remaining, *, prefetch=False):
+        hold = getattr(self.bot.youtube, "hq_hold", None)
+        if not self.link.enabled or not isinstance(hold, tuple) or len(hold) != 3 or hold[0] != "network":
+            return 0.0
+        _, stamp, gate = hold
+        now = time.monotonic()
+        origin = track.extra.get("network_origin")
+        stage = origin[1] if origin and origin[0] == stamp else "gate"
+        # The desktop owns its minimum wait. A longer bot backoff is per track,
+        # never a way to bypass that shared wait or extend the session deadline.
+        delay = max(0, gate - now)
+        if count > 1:
+            delay = max(delay, (90, 180, 300)[min(count - 2, 2)])
+        delay = min(delay, max(0, remaining))
+        if track.extra.get("network_seen") != stamp:
+            track.extra["network_seen"] = stamp
+            why = track.extra.get("network_why", "network") if stage != "gate" else "network"
+            phase = "prefetch" if prefetch else "network" if count <= 1 else "retry"
+            report(self, phase, stage, why,
+                   attempt=count, wait_s=math.ceil(delay))
+            monitor = getattr(self.bot, "hq_incidents", None)
+            if monitor:
+                monitor.check(self)
+        return now + delay
+
     async def _resolve(self, track: Track) -> StreamInfo:
         """곡의 음원을 준비한다(유튜브에서 찾기 → 내려받기). 미리 받기와 재생이 겹쳐도 한 번만 받는다."""
         lock = track.extra.setdefault("lock", asyncio.Lock())
@@ -385,7 +470,29 @@ class GuildPlayer:
                     info = None  # 보관함에서 정리된 파일
             if info is None:
                 avoid = tuple(track.extra.get("avoid_routes", ()))
-                info = await asyncio.to_thread(self.bot.youtube.fetch, track.playback_url, avoid)
+                # A failed prefetch may be followed immediately by the real play.
+                # Reuse a definitive miss briefly, never a login or network hold.
+                failed = track.extra.get("playlist_miss")
+                if failed and time.monotonic() < failed[0]:
+                    raise SourceError(failed[1])
+                track.extra.pop("playlist_miss", None)
+                try:
+                    info = await self._request(track, "audio", self.bot.youtube.fetch, track.playback_url, avoid)
+                except SessionUnavailableError:
+                    raise
+                except SourceError as miss:
+                    if not getattr(self.bot.config, "youtube_chrome_audio", False):
+                        raise
+                    from .sources import playlist_match
+                    if not isinstance(miss, playlist_match.CatalogMiss) or not playlist_match.eligible(track):
+                        raise
+                    try:
+                        info = await self._replace_unavailable(track)
+                    except SessionUnavailableError:
+                        raise
+                    except SourceError as exc:
+                        track.extra["playlist_miss"] = (time.monotonic() + 300, str(exc))
+                        raise
                 track.extra["stream"] = (info, time.monotonic())
 
             if info.title and (not track.title or track.title == track.video_id):
@@ -431,33 +538,49 @@ class GuildPlayer:
             if (self.bot.config.youtube_recovery_seconds and not self._closed and self.is_playing
                     and self.queue and self.queue[0] is track and self._prefetch_notice is not track):
                 self._prefetch_notice = track
-                log.warning("[%s] 다음 곡 준비 중 유튜브 인증 대기 감지", self.guild.name)
+                delay = self._network_hold(track, 1, self.bot.config.youtube_recovery_seconds, prefetch=True)
+                issue = "네트워크 응답 실패" if delay else "인증 또는 요청 제한"
+                log.warning("[%s] 다음 곡 준비 대기 · %s", self.guild.name, issue)
                 self.bot.dispatch("hq_track_error", self, track,
-                                  "다음 곡 준비 중 유튜브 인증 또는 요청 제한 문제가 감지됐습니다. "
+                                  f"다음 곡 준비 중 {issue} 문제가 감지됐습니다. "
                                   "현재 곡은 계속 재생합니다.")
         except Exception as exc:  # 재생 차례가 오면 다시 시도하고 그때 알린다
             log.debug("[%s] 미리 받기 실패: %s — %s", self.guild.name, track.display, exc)
 
     def _save_auth_wait(self) -> None:
-        if not self._auth_wait or self._closed or not self.current:
+        if not (self._auth_wait or self._voice_wait) or self._closed:
             return
-        tracks = [self.current, *self.queue]
+        tracks = ([self.current] if self.current and not self._skip_requested else []) + list(self.queue)
+        if not tracks:
+            return
         try:
             saved = self.bot.store.save_interrupted(self.guild.id, tracks)
+            if self.link.enabled and self._last_snapshot != (saved, len(tracks)):
+                report(self, "saved" if saved == len(tracks) else "partial", "queue", saved=saved)
+                self._last_snapshot = (saved, len(tracks))
             if saved != len(tracks):
                 log.warning("[%s] 인증 복구 목록에서 지원하지 않는 항목 %d개 제외", self.guild.name, len(tracks) - saved)
         except (sqlite3.Error, TypeError, ValueError):
+            report(self, "save_error", "queue")
             log.warning("[%s] 인증 복구 목록 저장 실패. 메모리에서 계속 대기합니다.", self.guild.name)
 
-    def _finish_auth_wait(self) -> None:
+    def _voice_restored(self):
         if self._auth_wait:
+            self._voice_wait = False
+        else:
+            self._finish_auth_wait()
+
+    def _finish_auth_wait(self) -> None:
+        if self._auth_wait or self._voice_wait:
+            self._voice_wait = False
+            self._last_snapshot = None
             self._auth_wait = False
             try:
                 self.bot.store.save_interrupted(self.guild.id, [])
             except sqlite3.Error:
                 log.warning("[%s] 인증 복구 목록 정리 실패", self.guild.name)
 
-    async def _wait_for_session(self) -> None:
+    async def _wait_for_session(self, not_before=0.0) -> None:
         """재생을 건너뛰거나 로컬 쿠키가 교체될 때까지 네트워크 요청 없이 기다린다."""
         while not self._skip_requested and not self._closed:
             self._wake.clear()
@@ -466,7 +589,9 @@ class GuildPlayer:
                 await asyncio.wait_for(self._wake.wait(), timeout=interval)
             except asyncio.TimeoutError:
                 pass
-            if self._skip_requested or self._closed or await asyncio.to_thread(self.bot.youtube.session_ready):
+            if self._skip_requested or self._closed or not await self.link.ready():
+                return
+            if time.monotonic() >= not_before and await asyncio.to_thread(self.bot.youtube.session_ready):
                 return
 
     async def _play(self, track: Track) -> None:
@@ -480,8 +605,11 @@ class GuildPlayer:
         self._notify()
 
         deadline = None
+        failures = 0
         while not self._skip_requested and not self._closed:
             try:
+                if not await self.link.ready() or self._skip_requested:
+                    return
                 info, plan = await self._prepare(track)
                 break
             except SessionUnavailableError as exc:
@@ -494,17 +622,27 @@ class GuildPlayer:
                         self._auth_wait = True
                         self._save_auth_wait()
                     deadline = asyncio.get_running_loop().time() + timeout
-                    log.warning("[%s] 유튜브 로그인 복구 대기: %s", self.guild.name, exc)
-                    message = f"{exc}\n최대 {timeout}초 동안 현재 곡과 대기열을 유지합니다."
+                    hold = getattr(self.bot.youtube, "hq_hold", None)
+                    network = isinstance(hold, tuple) and hold and hold[0] == "network"
+                    message = "네트워크 응답을 받지 못해 같은 곡을 다시 시도합니다." if network else str(exc)
+                    log.warning("[%s] 음원 복구 대기 · %s", self.guild.name, message)
+                    message += f"\n최대 {timeout}초 동안 현재 곡과 대기열을 유지합니다."
+                    if self.link.enabled:
+                        message += "\n음성 연결도 끊기면 최대 120초 동안 연결 복구를 시도합니다."
                     if recovery:
                         message += "\n퇴장 후에는 서버 관리자가 /대기열복구 로 저장된 곡을 확인할 수 있습니다."
                     self.bot.dispatch("hq_track_error", self, track, message)
+                hold = getattr(self.bot.youtube, "hq_hold", None)
+                failures = failures + 1 if isinstance(hold, tuple) and hold and hold[0] == "network" else 0
+                not_before = self._network_hold(track, failures, deadline - asyncio.get_running_loop().time())
                 try:
                     async with asyncio.timeout_at(deadline):
-                        await self._wait_for_session()
+                        await self._wait_for_session(not_before)
                 except asyncio.TimeoutError:
                     raise exc from None  # 일반 곡 실패와 구분하여 재생 루프를 끝낸다
             except SourceError as exc:
+                if self.link.pending and not await self.link.ready():
+                    return
                 self._finish_auth_wait()
                 await self._on_failure(track, str(exc))
                 return
@@ -516,7 +654,7 @@ class GuildPlayer:
         else:
             return
 
-        if self._skip_requested or self.voice is None or not self.voice.is_connected():
+        if not await self.link.ready() or self._skip_requested or self.voice is None or not self.voice.is_connected():
             return
 
         self.current_info = info
@@ -524,12 +662,14 @@ class GuildPlayer:
         self.current_plan = plan
         loop = asyncio.get_running_loop()
 
-        def after(error: Exception | None) -> None:
-            self._after_error = error
-            loop.call_soon_threadsafe(self._finished.set)
+        def complete(serial, error):
+            if self._attempt_serial == serial and not self._closed:
+                self._after_error = error
+                self._finished.set()
 
         start_at = 0.0
         announced = False
+        resume_paused = False
         while True:
             self._finished.clear()
             self._after_error = None
@@ -539,11 +679,25 @@ class GuildPlayer:
             started = time.monotonic()
             try:
                 source = self._make_source(info, plan, start_at)
-                self.voice.play(source, after=after)
+                self._attempt_serial += 1
+                serial = self._attempt_serial
+                self.voice.play(source, after=lambda error, s=serial: loop.call_soon_threadsafe(complete, s, error))
+                if resume_paused:
+                    self.pause()
+                if self._voice_wait and not self._auth_wait:
+                    self._voice_restored()
+                    report(self, "continued", why="paused" if resume_paused else "restored", position=int(start_at))
+                resume_paused = False
                 if self._auth_wait:
+                    if failures and self.link.enabled:
+                        report(self, "resumed", "audio", "restored", attempt=failures)
                     self._finish_auth_wait()
-                    log.info("[%s] 인증 대기 종료 후 재생 시작", self.guild.name)
+                    log.info("[%s] 음원 복구 대기 종료 후 재생 시작", self.guild.name)
             except Exception as exc:  # ffmpeg 를 못 찾았거나 연결이 끊긴 경우
+                if self._voice_wait and self.link.enabled:
+                    report(self, "failed", "queue", "error")
+                    self.bot.players.schedule_destroy(self.guild.id, reason="error")
+                    return
                 self._finish_auth_wait()
                 await self._on_failure(track, f"재생을 시작하지 못했습니다: {exc}")
                 return
@@ -560,6 +714,15 @@ class GuildPlayer:
             self._notify()
 
             await self._finished.wait()
+            if not self._skip_requested and not self._closed and not await self.link.ready():
+                return
+            if self.link.restart:
+                restart, pos, paused = self.link.restart
+                self.link.restart = None
+                if restart is track and not self._skip_requested and not self._closed:
+                    start_at = 0 if info.is_live else max(0, min(pos, track.duration - 1 if track.duration else pos))
+                    resume_paused = paused
+                    continue
             elapsed = time.monotonic() - started
 
             # 구간 이동: 같은 곡을 새 위치에서 다시 시작한다.
@@ -684,6 +847,13 @@ class PlayerManager:
         """플레이어를 만들고 음성 채널에 연결한다. 이미 있으면 그대로 돌려준다."""
         async with self.lock(guild.id):
             player = self._players.get(guild.id)
+            if player and player.link.enabled and (player.link.pending or
+                    (player.voice and not player.voice.is_connected() and (player.current or player.queue))):
+                if player.channel != voice_channel:
+                    raise SourceError("원래 채널에서 연결을 복구하고 있어요.")
+                if not player.link.pending:
+                    player.link.loss()
+                return player
             if player and player.voice and player.voice.is_connected():
                 if text_channel_id:
                     player.text_channel_id = text_channel_id
@@ -698,8 +868,11 @@ class PlayerManager:
 
             await self._maybe_raise_bitrate(guild, voice_channel)
             try:
+                options = {}
+                if getattr(self.bot.config, "youtube_chrome_audio", False) and self.bot.config.youtube_recovery_seconds:
+                    options["cls"] = ObservedVoice
                 voice = await voice_channel.connect(
-                    timeout=VOICE_CONNECT_TIMEOUT, reconnect=True, self_deaf=True
+                    timeout=VOICE_CONNECT_TIMEOUT, reconnect=True, self_deaf=True, **options
                 )
             except asyncio.TimeoutError as exc:
                 raise SourceError("음성 채널 연결 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.") from exc
@@ -737,6 +910,10 @@ class PlayerManager:
         player = self._players.pop(guild_id, None)
         if player is None:
             return
+        if player.link.enabled:
+            cause = "hold_end" if reason == "idle" and player._auth_wait else reason
+            if cause != "idle" or player.link.pending:
+                report(player, "closed", "control", cause)
         if reason == "manual":
             player._finish_auth_wait()
         played = player.played_tracks()
