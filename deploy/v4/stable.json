@@ -1,0 +1,10 @@
+{
+  "files": {
+    "hqbot/update_status.py": {
+      "commit": "70fb0e6ae52ed932cba388c92ef03f9df0e8aaf2",
+      "sha256": "dd29fbb4ee3bb7505b629112d1e040852f39002a40ae00fecc9a66e94eaddc72"
+    }
+  },
+  "schema": 1,
+  "version": "4.0.0"
+}
