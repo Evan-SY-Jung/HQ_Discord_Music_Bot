@@ -76,7 +76,7 @@ svg { flex: none; }
   display: flex; flex-direction: column; gap: 20px;
 }
 .side-rail {
-  position: absolute; top: 0; left: 0; width: 81px; padding: 92px 6px 28px; display: flex; flex-direction: column; gap: 6px;
+  position: absolute; top: 0; left: 0; width: 80px; padding: 92px 6px 28px; display: flex; flex-direction: column; gap: 6px;
 }
 .rail-item {
   display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 12px 4px 10px; border-radius: 14px;
@@ -92,7 +92,7 @@ svg { flex: none; }
 
 /* 접고 펴는 움직임. 폭은 천천히 이어지고, 내용은 겹치지 않게 앞뒤로 나뉘어 바뀐다 */
 .app.side-anim .sidebar { transition: flex-basis var(--side-time) var(--side-ease), width var(--side-time) var(--side-ease), background-color var(--side-time) ease, border-color var(--side-time) ease, transform var(--side-time) var(--side-ease), visibility 0s; }
-.app.side-anim .main { transition: padding-top var(--side-time) var(--side-ease); }
+.app.side-anim .main { transition: padding var(--side-time) var(--side-ease); }
 .app.side-anim .side-full { transition: opacity .3s ease .08s, transform var(--side-time) var(--side-ease), visibility 0s; }
 .app.side-anim .side-rail { transition: opacity .28s ease .18s, transform var(--side-time) var(--side-ease), visibility 0s; }
 .app.side-anim.side-mini .side-full { transition: opacity .18s ease, transform var(--side-time) var(--side-ease), visibility 0s .2s; }
@@ -110,7 +110,8 @@ svg { flex: none; }
 .content { display: flex; flex-direction: column; gap: 40px; min-width: 0; }
 .content.tight { gap: 32px; }
 
-.app.side-mini .main { padding-top: 94px; } /* 위쪽에 로고 자리를 비운다 */
+/* 접으면 위쪽에 로고 자리를 비우고, 본문 양옆 여백을 똑같이 맞춘다(왼쪽 = 아이콘 줄 82 + 48) */
+.app.side-mini .main { padding-top: 94px; padding-right: 130px; }
 .topline { display: none; align-items: center; gap: 10px; min-height: 44px; margin: -14px 0 -8px -8px; } /* 좁은 화면 전용 */
 
 /* 플리 화면 위쪽에 깔리는 표지 색 */
