@@ -25,18 +25,22 @@
       "sha256": "9202a7894696c6fbf255f657dc3c9a595f9fd2ea4b75a5bde524566aaa0a0018"
     },
     "hqbot/web/app.py": {
-      "commit": "4969fc0780425813952a7412ab5bc468d782e3f8",
-      "sha256": "f75855cb57ac0f2aa74e356331c31a60434057977ff28be4f67cad52d0b3a479"
+      "commit": "2e96caea357422bd5583e5e40c184a299f1996df",
+      "sha256": "c6d75178223d6a3797fea8998282c36616c427adee80246fa644d8ac1bdbfb46"
+    },
+    "hqbot/web/search.py": {
+      "commit": "2e96caea357422bd5583e5e40c184a299f1996df",
+      "sha256": "e6e28bd22d4ff5983f2538723ecc91bc1899a13ffbbd48c82eefbb0bcc6bbe0f"
     },
     "hqbot/web/static/app.css": {
-      "commit": "5c88a859e9ffd9dc01fb85c1f46306c624f95a19",
-      "sha256": "a7c96527525660214978957858b6d8956dc3ae6ef90a052595f12e35bce24caa"
+      "commit": "2e96caea357422bd5583e5e40c184a299f1996df",
+      "sha256": "f63dd20cd625281bc36727fd9cd8962785b0ceaac5f1c9ddd960b9ea3b3e59b3"
     },
     "hqbot/web/static/app.js": {
-      "commit": "4969fc0780425813952a7412ab5bc468d782e3f8",
-      "sha256": "5ce04969b56d65ea878fb1941658cd7e9fc701a2dd105a66b5e9eaa4f5575fbf"
+      "commit": "2e96caea357422bd5583e5e40c184a299f1996df",
+      "sha256": "bbc787f1683c46c524c50b600c1ac4db03fe5452f4d254c6ab252f3e2ad9e1c3"
     }
   },
   "schema": 1,
-  "version": "4.2.1"
+  "version": "4.3.0"
 }
