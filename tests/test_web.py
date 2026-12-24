@@ -485,6 +485,7 @@ async def test_login_returns_to_the_page_that_was_asked_for(site):
 
 async def test_login_never_sends_people_to_another_site(site):
     for wanted in ("https://evil.example", "//evil.example", "/\\evil.example", "/playlist/1/../../x",
+                   "/search?q=<b>", "/search?q=x\r\nSet-Cookie:a=b", "/searchx?q=1", "//search?q=1", "/search",
                    "/playlist?list=PLabcdefABC123&x=1", "/playlist?list=PL../../abc12", "/library/../x",
                    "/auth/logout", "/api/me", "/mine?x=1", "/playlist/1#x", "javascript:alert(1)", ""):
         start = await site.client.get("/auth/login", params={"next": wanted}, allow_redirects=False)
@@ -499,6 +500,15 @@ async def test_login_never_sends_people_to_another_site(site):
         headers={"Cookie": f"hq_oauth_state={state}; hq_next=https://evil.example"},
     )
     assert back.headers["Location"] in ("/", "/?login=failed")
+
+
+async def test_login_returns_to_a_search(site):
+    wanted = "/search?q=%EC%95%85%EB%AE%A4&type=albums&list=PLabcdefABC123"
+    start = await site.client.get("/auth/login", params={"next": wanted}, allow_redirects=False)
+    state = parse_qs(urlsplit(start.headers["Location"]).query)["state"][0]
+    back = await site.client.get(f"/auth/callback?code=abc&state={state}", allow_redirects=False)
+    place = urlsplit(back.headers["Location"])
+    assert place.path == "/search" and parse_qs(place.query) == parse_qs(urlsplit(wanted).query)
 
 
 # ---------------------------------------------------------------- 표지 사진

@@ -13,6 +13,7 @@ const state = {
   sort: { home: "new", mine: "new" },
   mineFilter: "",
   sideOpen: readSideOpen(),
+  owned: null, // 내 플리 번호 → 담긴 곡들(Set). 검색 결과에 '담김' 을 표시할 때 쓴다
 };
 
 const $ = (id) => document.getElementById(id);
@@ -53,6 +54,7 @@ const ICONS = {
   back: [["path", { d: "M19 12H5" }], ["path", { d: "m12 19-7-7 7-7" }]],
   pencil: [["path", { d: "M12 20h9" }], ["path", { d: "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" }]],
   close: [["path", { d: "M18 6 6 18" }], ["path", { d: "m6 6 12 12" }]],
+  history: [["path", { d: "M3 12a9 9 0 1 0 3-6.7" }], ["path", { d: "M3 4v4h4" }], ["path", { d: "M12 7v5l3 2" }]],
   link: [
     ["path", { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }],
     ["path", { d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" }],
@@ -156,6 +158,12 @@ const ERROR_TEXT = {
   changed: "목록이 바뀌었어요. 새로 불러왔으니 다시 해 주세요.",
   too_big: "사진이 너무 커요. 다른 사진을 골라 주세요.",
   not_image: "JPG, PNG, WebP 사진만 올릴 수 있어요.",
+  bad_query: "검색어를 다시 확인해 주세요.",
+  too_many: "검색을 너무 자주 했어요. 잠시 뒤 다시 해 주세요.",
+  search_failed: "유튜브 뮤직이 답하지 않아요. 잠시 뒤 다시 해 주세요.",
+  stale_search: "검색 결과가 오래됐어요. 다시 검색해 주세요.",
+  already_added: "이미 담긴 곡이에요.",
+  playlist_full: "이 플리에는 더 담을 수 없어요. 한 플리에 500곡까지예요.",
 };
 
 function errorText(error) {
@@ -206,7 +214,7 @@ function playlistCover(p, kind) {
 function cover(images, kind) {
   const list = (images || []).slice(0, 4);
   if (list.length === 0) {
-    const size = kind === "side-cover" ? 18 : kind === "row-cover" ? 20 : 44;
+    const size = kind === "side-cover" ? 18 : ["row-cover", "pick-cover"].includes(kind) ? 20 : 44;
     return el("span", { class: `cover ${kind}`, "aria-hidden": "true" }, icon("music", size, 1.8));
   }
   const quad = list.length === 4;
@@ -412,6 +420,416 @@ function renderSidebar() {
   syncSidebar();
 }
 
+// ---------------------------------------------------------------- 화면 틀
+
+// 검색바는 그대로 두고 그 아래만 다시 그린다(글자를 치는 중에 화면이 새로 그려져도 끊기지 않도록)
+function screen(key, className, makeBar) {
+  const content = $("content");
+  content.className = className;
+  const old = content.querySelector(":scope > .screen");
+  if (old && old.dataset.key === key) return old;
+  const body = el("div", { class: "screen", "data-key": key });
+  content.replaceChildren(makeBar ? makeBar() : "", body);
+  return body;
+}
+
+// ---------------------------------------------------------------- 검색바
+
+const HISTORY_KEEP = 20;
+const HISTORY_SHOW = 6;
+const historyKey = () => `hq.search.${state.me.user.id}`;
+
+function readHistory() {
+  try {
+    const list = JSON.parse(localStorage.getItem(historyKey()) || "[]");
+    return Array.isArray(list) ? list.filter((text) => typeof text === "string" && text).slice(0, HISTORY_KEEP) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeHistory(list) {
+  try {
+    localStorage.setItem(historyKey(), JSON.stringify(list.slice(0, HISTORY_KEEP)));
+  } catch {
+    // 저장하지 못하면 검색 기록만 남지 않는다
+  }
+}
+
+function searchPath({ q, type = "songs", list = "" }) {
+  const params = new URLSearchParams({ q });
+  if (type !== "songs") params.set("type", type);
+  if (list) params.set("list", list);
+  return `/search?${params}`;
+}
+
+let searchBarCount = 0;
+
+// list: 플리 화면에서 시작한 검색이면 그 플리의 고유 번호. 결과 화면까지 이어진다
+function searchBar({ list = "", value = "" } = {}) {
+  const panelId = `search-panel-${++searchBarCount}`;
+  let rows = [];
+  let active = -1;
+  let asked = 0;
+  let timer = null;
+  const input = el("input", {
+    type: "text", role: "combobox", "aria-label": "검색", "aria-autocomplete": "list", "aria-expanded": "false",
+    "aria-controls": panelId, enterkeyhint: "search", autocomplete: "off", autocapitalize: "off", spellcheck: "false",
+    maxlength: 100, placeholder: list ? "이 플리에 담을 곡 검색" : "곡, 가수, 앨범 검색",
+  });
+  input.value = value;
+  const clear = el("button", { class: "search-clear", type: "button", "aria-label": "검색어 지우기" }, icon("close", 16, 2.2));
+  const panel = el("div", { class: "search-panel", id: panelId, role: "listbox", hidden: true });
+  const form = el("form", { class: "search-form", role: "search", novalidate: true }, icon("search", 18), input, clear);
+  const wrap = el("div", { class: "search" }, form, panel);
+
+  const close = () => {
+    asked += 1; // 아직 오지 않은 답은 버린다
+    clearTimeout(timer);
+    panel.hidden = true;
+    rows = [];
+    active = -1;
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
+  };
+  const search = (text) => {
+    const q = text.trim().replace(/\s+/g, " ");
+    if (!q) return;
+    writeHistory([q, ...readHistory().filter((item) => item !== q)]);
+    input.value = q;
+    close();
+    input.blur();
+    const route = currentRoute();
+    go(searchPath({ q, type: route.page === "search" ? route.type : "songs", list }));
+  };
+  const show = (label, nodes) => {
+    if (!nodes.length) return close();
+    panel.setAttribute("aria-label", label);
+    panel.replaceChildren(...nodes.map((node) => node.row));
+    rows = nodes;
+    active = -1;
+    input.removeAttribute("aria-activedescendant");
+    panel.hidden = false;
+    input.setAttribute("aria-expanded", "true");
+  };
+  const row = (index, text, iconName, body, extra) => {
+    const option = el("div", { class: "search-option", role: "option", id: `${panelId}-${index}`, "aria-selected": "false", onclick: () => search(text) }, icon(iconName, 18), body);
+    return { text, option, row: el("div", { class: "search-row" }, option, extra) };
+  };
+  const showHistory = () => {
+    const history = readHistory();
+    show(
+      "검색 기록",
+      history.slice(0, HISTORY_SHOW).map((text, index) =>
+        row(index, text, "history", el("span", { class: "search-text", text }),
+          el("button", {
+            class: "search-forget", type: "button", "aria-label": `검색 기록 ${text} 지우기`,
+            onclick: () => {
+              writeHistory(readHistory().filter((item) => item !== text));
+              showHistory();
+              input.focus();
+            },
+          }, icon("trash", 17))),
+      ),
+    );
+  };
+  const showSuggestions = (typed, texts) => {
+    show(
+      "연관 검색어",
+      texts.filter((text) => text.toLowerCase() !== typed.toLowerCase()).slice(0, HISTORY_SHOW).map((text, index) => {
+        const same = text.toLowerCase().startsWith(typed.toLowerCase());
+        return row(index, text, "search", el(
+          "span", { class: "search-text" },
+          same ? el("span", { class: "typed", text: text.slice(0, typed.length) }) : null,
+          el("b", { text: same ? text.slice(typed.length) : text }),
+        ));
+      }),
+    );
+  };
+  const update = (wait) => {
+    clear.hidden = input.value === "";
+    clearTimeout(timer);
+    const turn = ++asked;
+    if (!input.value.trim()) return showHistory();
+    if (panel.getAttribute("aria-label") === "검색 기록") close();
+    // 한글을 치는 도중의 낱자("악ㅁ")는 빼고 물어본다. 넣으면 엉뚱한 검색어가 나온다
+    const typed = input.value.replace(/[ㄱ-ㅎㅏ-ㅣ]+$/, "").trim().replace(/\s+/g, " ");
+    if (!typed) return close();
+    asked = turn; // 위에서 기록을 닫았더라도 이번 물음은 살려 둔다
+    timer = setTimeout(async () => {
+      try {
+        const body = await api(`/api/search/suggest?q=${encodeURIComponent(typed)}`);
+        if (asked === turn && document.activeElement === input) showSuggestions(typed, body.suggestions);
+      } catch (error) {
+        if (await handleAuthError(error)) return;
+        if (asked === turn) close(); // 연관 검색어가 안 나와도 검색은 할 수 있다
+      }
+    }, wait);
+  };
+  const mark = (index) => {
+    if (active >= 0) {
+      rows[active].option.setAttribute("aria-selected", "false");
+      rows[active].row.classList.remove("on");
+    }
+    active = index;
+    if (index < 0) return input.removeAttribute("aria-activedescendant");
+    rows[index].option.setAttribute("aria-selected", "true");
+    rows[index].row.classList.add("on");
+    input.setAttribute("aria-activedescendant", rows[index].option.id);
+  };
+
+  input.addEventListener("focus", () => update(0));
+  input.addEventListener("click", () => { if (panel.hidden) update(0); });
+  input.addEventListener("input", () => update(200));
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229) return; // 한글을 조합하는 중의 키는 건드리지 않는다
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      if (!rows.length) return;
+      event.preventDefault();
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      mark(active < 0 && step < 0 ? rows.length - 1 : active + step >= rows.length ? -1 : active + step);
+    } else if (event.key === "Escape" && !panel.hidden) {
+      event.preventDefault();
+      close();
+    }
+  });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    search(active >= 0 ? rows[active].text : input.value);
+  });
+  clear.addEventListener("click", () => {
+    input.value = "";
+    input.focus();
+    update(0);
+  });
+  panel.addEventListener("mousedown", (event) => event.preventDefault()); // 목록을 눌러도 입력칸의 초점을 뺏지 않는다
+  wrap.addEventListener("focusout", (event) => { if (!wrap.contains(event.relatedTarget)) close(); });
+  clear.hidden = input.value === "";
+  wrap.setValue = (text) => {
+    if (document.activeElement === input) return; // 치고 있는 글자는 바꾸지 않는다
+    input.value = text;
+    clear.hidden = text === "";
+  };
+  return wrap;
+}
+
+// ---------------------------------------------------------------- 검색 결과
+
+const SEARCH_TABS = [["songs", "곡"], ["artists", "가수"], ["albums", "앨범"]];
+const searchCache = new Map();
+
+function noteTracks(detail) {
+  if (state.owned && detail.mine) state.owned.set(detail.id, new Set(detail.tracks.map((t) => t.video_id).filter(Boolean)));
+}
+
+async function loadOwned() {
+  const body = await api("/api/my-tracks");
+  state.owned = new Map(Object.entries(body.playlists).map(([id, ids]) => [Number(id), new Set(ids)]));
+}
+
+function holds(playlist, song) {
+  return Boolean(state.owned && state.owned.get(playlist.id)?.has(song.video_id));
+}
+
+function myPlaylists() {
+  return sorted((state.playlists || []).filter((p) => p.mine), "picker");
+}
+
+// 담거나 뺀 뒤: 사이드바의 곡 수, 받아 둔 플리, 화면의 + 버튼을 모두 맞춘다
+async function afterChange(detail) {
+  noteTracks(detail);
+  if (shownPlaylist && shownPlaylist.id === detail.id) shownPlaylist = detail;
+  refreshAddButtons();
+  await loadPlaylists();
+  renderSidebar();
+}
+
+async function putSong(playlist, song, q) {
+  let detail;
+  try {
+    detail = await api(`/api/playlists/${playlist.id}/tracks`, { method: "POST", json: { video_id: song.video_id, q } });
+  } catch (error) {
+    if (!(error instanceof ApiError && error.code === "already_added")) throw error;
+    detail = await api(`/api/playlists/${playlist.id}`); // 다른 창에서 이미 담았다
+  }
+  await afterChange(detail);
+  toast(`${playlist.name}에 담았어요`);
+}
+
+async function takeSong(playlist, song) {
+  let detail = await api(`/api/playlists/${playlist.id}`);
+  const track = detail.tracks.find((t) => t.video_id === song.video_id);
+  if (track) {
+    detail = await api(`/api/playlists/${playlist.id}/tracks/${track.position}?video=${encodeURIComponent(song.video_id)}`, { method: "DELETE" });
+  }
+  await afterChange(detail);
+  toast(`${playlist.name}에서 뺐어요`);
+}
+
+async function change(button, work) {
+  button.disabled = true;
+  try {
+    await work();
+    return true;
+  } catch (error) {
+    if (!(await handleAuthError(error))) toast(errorText(error));
+    return false;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function refreshAddButtons() {
+  for (const button of document.querySelectorAll(".add-btn")) button.refresh();
+}
+
+// target: 이 플리에 바로 담는다. 없으면 어느 플리에 담을지 고르게 한다
+function addButton(song, q, target) {
+  const button = el("button", { class: "add-btn", type: "button" });
+  const inside = () => (target ? holds(target, song) : myPlaylists().some((p) => holds(p, song)));
+  button.refresh = () => {
+    const on = inside();
+    button.classList.toggle("on", on);
+    button.setAttribute("aria-label", target ? (on ? `${song.title} 빼기` : `${song.title} 담기`) : `${song.title} 플리에 담기${on ? " (담긴 플리 있음)" : ""}`);
+    if (target) button.setAttribute("aria-pressed", on ? "true" : "false");
+    button.replaceChildren(icon(on ? "check" : "plus", 18, on ? 2.8 : 2.4));
+  };
+  button.addEventListener("click", () => {
+    if (!target) return openPicker(song, q);
+    change(button, () => (inside() ? takeSong(target, song) : putSong(target, song, q)));
+  });
+  button.refresh();
+  return button;
+}
+
+function songRow(song, q, target) {
+  return el(
+    "div",
+    { class: "song", role: "listitem" },
+    cover(song.thumbnail ? [song.thumbnail] : [], "row-cover"),
+    el(
+      "span",
+      { class: "song-text" },
+      el("span", { class: "song-title", title: song.title, text: song.title }),
+      el("span", { class: "song-artist", text: song.artist }),
+    ),
+    el("span", { class: "song-album" }, el("span", { title: song.album || null, text: song.album })),
+    el("span", { class: "track-time", text: formatDuration(song.duration) }),
+    addButton(song, q, target),
+  );
+}
+
+function searchCard(item, kind) {
+  const round = kind === "artists";
+  return el(
+    "div",
+    { class: `find-card ${round ? "round" : ""}`, role: "listitem" },
+    cover(item.thumbnail ? [item.thumbnail] : [], "find-cover"),
+    el("span", { class: "find-name", title: round ? item.name : item.title, text: round ? item.name : item.title }),
+    round ? null : el("span", { class: "find-meta", text: [item.type, item.year, item.artist].filter(Boolean).join(" · ") }),
+  );
+}
+
+async function searchResults(q, type) {
+  const key = `${type} ${q.toLowerCase()}`;
+  if (searchCache.has(key)) return searchCache.get(key);
+  const body = await api(`/api/search?type=${type}&q=${encodeURIComponent(q)}`);
+  searchCache.set(key, body.results);
+  if (searchCache.size > 60) searchCache.delete(searchCache.keys().next().value);
+  return body.results;
+}
+
+async function renderSearch(route) {
+  const { q, type, list } = route;
+  const body = screen(`search ${list}`, "content tight", () => searchBar({ list, value: q }));
+  body.previousElementSibling.setValue(q);
+  document.title = q ? `${q} · muzip` : "muzip";
+  if (!q) {
+    body.replaceChildren(el("h1", { class: "sr-only", text: "검색" }), el("p", { class: "empty", text: "찾고 싶은 곡, 가수, 앨범을 검색해 보세요." }));
+    return;
+  }
+  const results = el("div", { class: "results", "aria-live": "polite" });
+  const note = el("p", { class: "search-target" });
+  const tab = ([value, label]) =>
+    el("button", {
+      type: "button", "aria-pressed": value === type ? "true" : "false", text: label,
+      onclick: () => {
+        if (value === type) return;
+        history.replaceState(null, "", searchPath({ q, type: value, list }));
+        renderSearch(currentRoute());
+      },
+    });
+  body.replaceChildren(
+    el("h1", { class: "sr-only", text: `${q} 검색 결과` }),
+    el("div", { class: "section-head" }, el("div", { class: "toggle", role: "group", "aria-label": "결과 종류" }, SEARCH_TABS.map(tab)), note),
+    results,
+  );
+  const current = () => {
+    const now = currentRoute();
+    return results.isConnected && now.page === "search" && now.q === q && now.type === type && now.list === list;
+  };
+
+  if (!searchCache.has(`${type} ${q.toLowerCase()}`)) results.replaceChildren(el("p", { class: "loading", text: "찾는 중…" }));
+  try {
+    const [found] = await Promise.all([
+      searchResults(q, type),
+      type === "songs" && !state.owned ? loadOwned() : null,
+      state.playlists === null ? loadPlaylists() : null,
+    ]);
+    if (!current()) return;
+    const target = list ? myPlaylists().find((p) => p.code === list) || null : null;
+    if (target && type === "songs") {
+      note.replaceChildren("+를 누르면 ", el("a", { href: playlistPath(target), text: target.name }), "에 담겨요");
+    }
+    if (!found.length) {
+      results.replaceChildren(el("p", { class: "empty", text: `'${q}'에 맞는 ${SEARCH_TABS.find(([value]) => value === type)[1]} 결과가 없어요.` }));
+    } else if (type === "songs") {
+      results.replaceChildren(el("div", { class: "song-list", role: "list" }, found.map((song) => songRow(song, q, target))));
+    } else {
+      results.replaceChildren(el("div", { class: "find-grid", role: "list" }, found.map((item) => searchCard(item, type))));
+    }
+  } catch (error) {
+    if (await handleAuthError(error)) return;
+    if (!current()) return;
+    results.replaceChildren(
+      el("div", { class: "empty" }, el("p", { text: errorText(error) }),
+        el("button", { class: "btn ghost retry", type: "button", text: "다시 찾기", onclick: () => renderSearch(currentRoute()) })),
+    );
+  }
+}
+
+// 어느 플리에 담을지 고르는 팝업
+function openPicker(song, q) {
+  const choose = (button, p) => change(button, async () => {
+    await (holds(p, song) ? takeSong(p, song) : putSong(p, song, q));
+    closeModal();
+  });
+  const fresh = el(
+    "button",
+    { class: "pick-row", type: "button", onclick: () => openEditor(null, { note: "만들면 이 곡이 바로 담겨요.", after: (made) => putSong(made, song, q) }) },
+    el("span", { class: "pick-new", "aria-hidden": "true" }, icon("plus", 20, 2.4)),
+    el("span", { class: "pick-text" }, el("span", { class: "side-name", text: "새 재생목록" })),
+  );
+  const rows = myPlaylists().map((p) => {
+    const on = holds(p, song);
+    return el(
+      "button",
+      { class: "pick-row", type: "button", "aria-pressed": on ? "true" : "false", onclick: (event) => choose(event.currentTarget, p) },
+      playlistCover(p, "pick-cover"),
+      el("span", { class: "pick-text" }, el("span", { class: "side-name", text: p.name }), el("span", { class: "side-count", text: on ? "담겨 있어요 · 누르면 빼요" : `${p.track_count}곡` })),
+      on ? el("span", { class: "pick-on", "aria-hidden": "true" }, icon("check", 14, 3)) : null,
+    );
+  });
+  const cancel = el("button", { class: "btn ghost", type: "button", onclick: closeModal, text: "안 할래요" });
+  openModal(
+    "picker-heading",
+    el("div", { class: "modal-head" }, el("h2", { id: "picker-heading", text: "어느 플리에 담을까요?" }), el("p", { class: "modal-sub one-line", text: [song.title, song.artist].filter(Boolean).join(" · ") })),
+    el("div", { class: "pick-list" }, fresh, rows),
+    el("div", { class: "modal-actions" }, cancel),
+  );
+  (rows[0] || fresh).focus();
+}
+
 // ---------------------------------------------------------------- 로그인 안내
 
 function gate(...children) {
@@ -425,7 +843,7 @@ function gate(...children) {
 
 function renderLoginGate() {
   // 로그인하면 보려던 화면으로 돌아온다
-  const page = location.pathname + (location.pathname === "/playlist" ? location.search : "");
+  const page = location.pathname + (["/playlist", "/search"].includes(location.pathname) ? location.search : "");
   const next = page === "/" ? "" : `?next=${encodeURIComponent(page)}`;
   $("content").replaceChildren(
     gate(
@@ -502,11 +920,10 @@ function homeCard(p) {
 }
 
 function renderHome() {
-  const content = $("content");
-  content.className = "content";
+  const body = screen("home", "content tight", () => searchBar());
   const list = state.playlists;
   if (list === null) {
-    content.replaceChildren(el("div", { class: "loading", text: "불러오는 중…" }));
+    body.replaceChildren(el("div", { class: "loading", text: "불러오는 중…" }));
     return;
   }
   const head = el(
@@ -515,7 +932,7 @@ function renderHome() {
     el("h1", {}, "전체 플리 ", el("span", { class: "count", text: list.length })),
     list.length > 1 ? sortToggle("home", renderHome) : null,
   );
-  content.replaceChildren(
+  body.replaceChildren(
     el(
       "section",
       { class: "section" },
@@ -655,15 +1072,15 @@ function trackRow(p, t) {
 
 function showPlaylist(p) {
   shownPlaylist = p;
-  const content = $("content");
-  content.className = "content tight";
+  noteTracks(p);
+  const body = screen(`playlist ${p.code} ${p.mine}`, "content tight", p.mine ? () => searchBar({ list: p.code }) : null);
   const art = p.cover ? [p.cover] : p.covers;
   $("banner").replaceChildren(
     art.length ? el("div", { class: "banner-art" }, art.map((src) => el("img", { src, alt: "", referrerpolicy: "no-referrer" }))) : "",
   );
   const roundButton = (name, label, onclick) =>
     el("button", { class: "round-btn", type: "button", "aria-label": label, onclick }, icon(name, 18));
-  content.replaceChildren(
+  body.replaceChildren(
     el("a", { class: "back", href: p.mine ? "/library" : "/" }, icon("back", 18, 2.2), p.mine ? "내 플리" : "홈"),
     el(
       "section",
@@ -744,6 +1161,7 @@ async function removeTrack(p, t, button) {
   try {
     const query = t.video_id ? `?video=${encodeURIComponent(t.video_id)}` : "";
     const updated = await api(`/api/playlists/${p.id}/tracks/${t.position}${query}`, { method: "DELETE" });
+    noteTracks(updated);
     if (currentRoute().code === p.code) showPlaylist(updated);
     await loadPlaylists();
     renderSidebar();
@@ -770,7 +1188,8 @@ function closeModal() {
 }
 
 // 새 플레이리스트(playlist 가 null) 또는 제목·설명 수정
-function openEditor(playlist) {
+// after: 만든 뒤 그 플리 화면으로 가는 대신 할 일(검색 화면에서 새로 만들어 담을 때)
+function openEditor(playlist, { note = "곡은 다음 화면에서 넣을 수 있어요.", after = null } = {}) {
   const editing = playlist !== null;
   let busy = false;
   const titleCount = el("span", { class: "hint" });
@@ -808,6 +1227,16 @@ function openEditor(playlist) {
         ? await api(`/api/playlists/${playlist.id}`, { method: "PATCH", json })
         : await api("/api/playlists", { method: "POST", json });
       closeModal();
+      if (after) {
+        await loadPlaylists();
+        try {
+          await after(saved);
+        } catch (error) {
+          if (!(await handleAuthError(error))) toast(errorText(error)); // 플리는 만들어졌고 곡만 못 담았다
+          renderSidebar();
+        }
+        return;
+      }
       shownPlaylist = saved;
       await loadPlaylists();
       if (currentRoute().code === saved.code) render();
@@ -831,7 +1260,7 @@ function openEditor(playlist) {
         "div",
         { class: "modal-head" },
         el("h2", { id: "editor-heading", text: editing ? "플레이리스트 수정" : "새 플레이리스트" }),
-        editing ? null : el("p", { class: "modal-sub", text: "곡은 다음 화면에서 넣을 수 있어요." }),
+        editing ? null : el("p", { class: "modal-sub", text: note }),
       ),
       el(
         "div",
@@ -985,6 +1414,7 @@ function openDelete(playlist) {
         return;
       }
     }
+    if (state.owned) state.owned.delete(playlist.id);
     if (shownPlaylist && shownPlaylist.id === playlist.id) shownPlaylist = null;
     await loadPlaylists();
     openDeleted(playlist.name);
@@ -1047,6 +1477,17 @@ function currentRoute() {
     const code = new URLSearchParams(location.search).get("list") || "";
     return { page: "playlist", code: /^PL[0-9A-Za-z]{12}$/.test(code) ? code : "0" }; // 0번은 없으므로 "찾을 수 없어요" 가 나온다
   }
+  if (location.pathname === "/search") {
+    const params = new URLSearchParams(location.search);
+    const type = params.get("type");
+    const list = params.get("list") || "";
+    return {
+      page: "search", code: null,
+      q: (params.get("q") || "").trim().replace(/\s+/g, " ").slice(0, 100),
+      type: SEARCH_TABS.some(([value]) => value === type) ? type : "songs",
+      list: /^PL[0-9A-Za-z]{12}$/.test(list) ? list : "",
+    };
+  }
   if (location.pathname === "/library") return { page: "mine", code: null };
   return { page: "home", code: null };
 }
@@ -1098,6 +1539,7 @@ function render() {
   if (!me.member) return renderNotMember();
   if (route.page === "playlist") return renderPlaylist(route.code);
   if (route.page === "mine") return renderMine();
+  if (route.page === "search") return renderSearch(route);
   return renderHome();
 }
 
@@ -1108,6 +1550,7 @@ async function logout() {
     // 이미 로그아웃된 상태여도 아래에서 화면을 맞춘다
   }
   state.playlists = null;
+  state.owned = null;
   shownPlaylist = null;
   try {
     await loadMe();
@@ -1148,7 +1591,7 @@ async function start() {
   if (isMember()) {
     await loadPlaylists();
     // 플리 화면은 이미 자기 내용을 받아 그렸으므로 사이드바만 채운다
-    if (currentRoute().page === "playlist") renderSidebar();
+    if (["playlist", "search"].includes(currentRoute().page)) renderSidebar();
     else render();
   }
 }

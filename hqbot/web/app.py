@@ -23,6 +23,7 @@ from ..models import Track
 from ..store import (
     PLAYLIST_DESCRIPTION_MAX,
     PLAYLIST_NAME_MAX,
+    PLAYLIST_TRACK_MAX,
     Playlist,
     PlaylistConflict,
     PlaylistError,
@@ -32,6 +33,7 @@ from ..store import (
     WebSession,
 )
 from .discord_oauth import DiscordOAuth, OAuthError, avatar_url
+from .search import KINDS, MusicSearch, SearchFailed, TooManySearches, clean_query
 
 if TYPE_CHECKING:
     from ..bot import HQBot
@@ -50,7 +52,8 @@ MAX_COVER_BYTES = 2 * 1024 * 1024  # 화면에서 줄여서 보내므로 보통 
 COVER_NAME = re.compile(r"\d{1,18}-[0-9a-f]{12}\.(?:jpg|png|webp)")
 COVER_TYPES = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
 PLAYLIST_CODE = re.compile(r"PL[0-9A-Za-z]{12}")
-PAGE_PATH = re.compile(r"/(?:library|playlist\?list=PL[0-9A-Za-z]{12})?")  # 로그인 뒤 돌아갈 수 있는 화면
+VIDEO_ID = re.compile(r"[0-9A-Za-z_-]{11}")
+PAGE_PATH = re.compile(r"/(?:library|playlist\?list=PL[0-9A-Za-z]{12}|search\?[0-9A-Za-z%=&+._~-]{1,900})?")  # 로그인 뒤 돌아갈 수 있는 화면
 NEXT_COOKIE = "hq_next"
 FONT_STYLES = "https://fonts.googleapis.com"
 FONT_FILES = "https://fonts.gstatic.com"
@@ -122,12 +125,13 @@ def bot_member_lookup(bot: "HQBot") -> MemberLookup:
 
 
 class Dashboard:
-    def __init__(self, bot: "HQBot", oauth: DiscordOAuth, member_lookup: MemberLookup) -> None:
+    def __init__(self, bot: "HQBot", oauth: DiscordOAuth, member_lookup: MemberLookup, music: MusicSearch) -> None:
         self.bot = bot
         self.config = bot.config
         self.store = bot.store
         self.oauth = oauth
         self.lookup = member_lookup
+        self.music = music
         self.guild_id = bot.config.dashboard_guild_id or 0
         self.secure = (bot.config.dashboard_url or "").startswith("https://")
         parts = urlsplit(bot.config.dashboard_url or "")
@@ -329,14 +333,19 @@ class Dashboard:
         return web.json_response(self.detail_json(playlist, viewer))
 
     @staticmethod
-    async def _text_fields(request: web.Request) -> tuple[str, str]:
-        """요청에 담긴 제목과 설명. 길이는 저장할 때 다시 확인한다."""
+    async def _json_object(request: web.Request) -> dict[str, Any]:
         try:
             body = await request.json()
         except Exception:  # 잘못된 JSON, 너무 큰 본문 등
             raise json_error(400, "요청을 읽을 수 없습니다.") from None
         if not isinstance(body, dict):
             raise json_error(400, "요청을 읽을 수 없습니다.")
+        return body
+
+    @staticmethod
+    async def _text_fields(request: web.Request) -> tuple[str, str]:
+        """요청에 담긴 제목과 설명. 길이는 저장할 때 다시 확인한다."""
+        body = await Dashboard._json_object(request)
         name = body.get("name", "")
         description = body.get("description", "")
         if not isinstance(name, str) or not isinstance(description, str):
@@ -455,6 +464,72 @@ class Dashboard:
         response.headers["Cache-Control"] = "private, max-age=31536000, immutable"
         return response
 
+    # ------------------------------------------------------------- search
+
+    async def _search_request(self, request: web.Request) -> str:
+        viewer = await self.member_session(request)
+        query = clean_query(request.query.get("q", ""))
+        if not query:
+            raise json_error(400, "검색어를 확인해 주세요.", "bad_query")
+        try:
+            self.music.count(viewer.user_id)
+        except TooManySearches:
+            raise json_error(429, "검색을 너무 자주 했습니다.", "too_many") from None
+        return query
+
+    async def suggest(self, request: web.Request) -> web.StreamResponse:
+        query = await self._search_request(request)
+        try:
+            return web.json_response({"suggestions": await self.music.suggest(query)})
+        except SearchFailed:
+            raise json_error(502, "유튜브 뮤직이 답하지 않습니다.", "search_failed") from None
+
+    async def search(self, request: web.Request) -> web.StreamResponse:
+        query = await self._search_request(request)
+        kind = request.query.get("type", "songs")
+        if kind not in KINDS:
+            raise json_error(400, "검색 종류를 확인해 주세요.", "bad_query")
+        try:
+            return web.json_response({"type": kind, "results": await self.music.search(kind, query)})
+        except SearchFailed:
+            raise json_error(502, "유튜브 뮤직이 답하지 않습니다.", "search_failed") from None
+
+    async def my_tracks(self, request: web.Request) -> web.StreamResponse:
+        """내 플레이리스트마다 어떤 곡이 들어 있는지. 검색 결과에 '담김' 을 표시하는 데 쓴다."""
+        viewer = await self.member_session(request)
+        mine = [p for p in self.store.list_playlists(self.guild_id) if p.owner_id == viewer.user_id]
+        return web.json_response(
+            {"playlists": {str(p.id): [t.video_id for t in self.store.playlist_tracks(p.id) if t.video_id] for p in mine}}
+        )
+
+    async def add_track(self, request: web.Request) -> web.StreamResponse:
+        viewer = await self.member_session(request)
+        playlist_id = self._number(request, "playlist_id")
+        body = await self._json_object(request)
+        video_id, query = body.get("video_id"), body.get("q", "")
+        if not isinstance(video_id, str) or not VIDEO_ID.fullmatch(video_id) or not isinstance(query, str):
+            raise json_error(400, "담을 곡을 확인해 주세요.")
+        with playlist_errors():
+            self.store.own_playlist(self.guild_id, playlist_id, viewer.user_id)  # 찾기 전에 권한부터 본다
+        try:
+            track = await self.music.track(video_id, clean_query(query))
+        except SearchFailed:
+            raise json_error(502, "유튜브 뮤직이 답하지 않습니다.", "search_failed") from None
+        if track is None:
+            raise json_error(409, "검색 결과가 오래되었습니다. 다시 검색해 주세요.", "stale_search")
+        # 여기부터 저장까지는 중간에 끊기지 않으므로 다른 요청과 섞이지 않는다.
+        with playlist_errors():
+            playlist = self.store.own_playlist(self.guild_id, playlist_id, viewer.user_id)
+            tracks = self.store.playlist_tracks(playlist.id)
+            if any(t.video_id == video_id for t in tracks):
+                raise json_error(409, "이미 담긴 곡입니다.", "already_added")
+            if len(tracks) >= PLAYLIST_TRACK_MAX:
+                raise json_error(409, f"곡은 {PLAYLIST_TRACK_MAX}개까지 담을 수 있습니다.", "playlist_full")
+            playlist, _ = self.store.save_playlist(
+                self.guild_id, viewer.user_id, playlist.owner_name, playlist.name, [*tracks, track]
+            )
+        return web.json_response(self.detail_json(playlist, viewer), status=201)
+
     async def remove_track(self, request: web.Request) -> web.StreamResponse:
         viewer = await self.member_session(request)
         playlist_id = self._number(request, "playlist_id")
@@ -471,7 +546,7 @@ def json_error(status: int, message: str, code: str | None = None) -> web.HTTPEx
     """화면이 읽을 수 있는 오류. code 는 화면이 자기 말투로 바꿔 보여줄 때 쓴다."""
     error_class = {
         400: web.HTTPBadRequest, 401: web.HTTPUnauthorized, 403: web.HTTPForbidden, 404: web.HTTPNotFound,
-        409: web.HTTPConflict,
+        409: web.HTTPConflict, 429: web.HTTPTooManyRequests, 502: web.HTTPBadGateway,
     }
     body = {"error": message} if code is None else {"error": message, "code": code}
     return error_class.get(status, web.HTTPInternalServerError)(
@@ -532,6 +607,7 @@ def create_app(
     *,
     oauth: DiscordOAuth | None = None,
     member_lookup: MemberLookup | None = None,
+    music: MusicSearch | None = None,
 ) -> web.Application:
     config = bot.config
     oauth = oauth or DiscordOAuth(
@@ -540,12 +616,14 @@ def create_app(
         client_secret=config.discord_client_secret or "",
         redirect_uri=f"{config.dashboard_url}/auth/callback",
     )
-    dashboard = Dashboard(bot, oauth, member_lookup or bot_member_lookup(bot))
+    music = music or MusicSearch(lambda: bot.ytmusic.client)
+    dashboard = Dashboard(bot, oauth, member_lookup or bot_member_lookup(bot), music)
 
     app = web.Application(middlewares=[security_middleware(dashboard.origin)], client_max_size=MAX_BODY_BYTES)
     app.router.add_get("/", dashboard.index)
     app.router.add_get("/library", dashboard.index)
     app.router.add_get("/playlist", dashboard.index)
+    app.router.add_get("/search", dashboard.index)
     app.router.add_get("/mine", dashboard.old_library)
     app.router.add_get("/playlist/{playlist_id:\\d{1,15}}", dashboard.old_playlist)
     app.router.add_get("/covers/{name}", dashboard.cover_file)
@@ -558,7 +636,11 @@ def create_app(
     app.router.add_get("/api/playlists/{playlist_id}", dashboard.playlist)
     app.router.add_patch("/api/playlists/{playlist_id}", dashboard.update_playlist)
     app.router.add_delete("/api/playlists/{playlist_id}", dashboard.delete_playlist)
+    app.router.add_post("/api/playlists/{playlist_id}/tracks", dashboard.add_track)
     app.router.add_delete("/api/playlists/{playlist_id}/tracks/{position}", dashboard.remove_track)
+    app.router.add_get("/api/search", dashboard.search)
+    app.router.add_get("/api/search/suggest", dashboard.suggest)
+    app.router.add_get("/api/my-tracks", dashboard.my_tracks)
     app.router.add_put("/api/playlists/{playlist_id}/cover", dashboard.upload_cover)
     app.router.add_delete("/api/playlists/{playlist_id}/cover", dashboard.reset_cover)
     app.router.add_static("/static/", STATIC_DIR, append_version=True)

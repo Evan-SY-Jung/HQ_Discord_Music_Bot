@@ -204,6 +204,7 @@ svg { flex: none; }
 .page-kicker { font-size: 15px; color: var(--muted); }
 .page-title h1 { font-size: 48px; line-height: 1.1; font-weight: 900; letter-spacing: -0.045em; }
 
+.screen { display: flex; flex-direction: column; gap: inherit; min-width: 0; }
 .section { display: flex; flex-direction: column; gap: 20px; }
 .section-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 .section-head h1, .section-head h2 { font-size: 26px; line-height: 1.3; font-weight: 800; letter-spacing: -0.035em; }
@@ -280,6 +281,84 @@ input::placeholder, textarea::placeholder { color: var(--faint); opacity: 1; }
 .empty { padding: 88px 24px 96px; text-align: center; font-size: 17px; color: var(--muted); line-height: 1.6; }
 .loading { padding: 88px 24px; text-align: center; color: var(--dim); }
 
+/* ───────────────────────────── 검색 */
+
+.search { position: relative; z-index: 6; width: 100%; max-width: 480px; }
+.search-form {
+  display: flex; align-items: center; gap: 10px; height: 50px; padding: 0 6px 0 18px; border-radius: 999px;
+  background: var(--field); color: var(--muted); transition: background-color .2s ease;
+}
+.search-form:hover { background: #1f1f22; }
+.search-form:focus-within { outline: 1.5px solid var(--text); color: var(--text); background: var(--field); }
+.search-form input { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; background: transparent; font-size: 15px; color: var(--text); }
+.search-form input:focus-visible { outline: none; }
+.search-clear, .search-forget {
+  flex: none; display: flex; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 50%;
+  background: transparent; color: var(--muted);
+}
+.search-clear { width: 38px; height: 38px; }
+.search-clear[hidden] { display: none; }
+.search-clear:hover, .search-forget:hover { background: var(--chip-hover); color: var(--text); }
+.search-panel {
+  position: absolute; top: 58px; left: 0; right: 0; padding: 8px; border: 1px solid var(--chip); border-radius: 20px;
+  background: var(--field); box-shadow: 0 16px 40px rgba(0, 0, 0, .55); display: flex; flex-direction: column;
+}
+.search-panel[hidden] { display: none; }
+.search-row { display: flex; align-items: center; border-radius: 12px; }
+.search-row:hover, .search-row.on { background: var(--line); }
+.search-option { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; height: 46px; padding: 0 12px; font-size: 15px; cursor: pointer; }
+.search-option svg { color: var(--muted); }
+.search-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.search-text .typed { color: var(--muted); }
+.search-text b { font-weight: 800; }
+.search-forget { width: 44px; height: 44px; }
+
+.search-target { font-size: 14px; color: var(--muted); }
+.search-target a { font-weight: 700; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--faint); }
+.results { margin-top: -12px; }
+.song-list { display: flex; flex-direction: column; }
+.song { display: flex; align-items: center; gap: 16px; padding: 8px; margin: 0 -8px; border-radius: 14px; }
+.song:hover { background: var(--panel); }
+.song-text { flex: 5 1 0; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.song-title, .song-artist, .song-album span, .one-line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.song-title { max-width: 340px; font-size: 15px; font-weight: 700; }
+.song-artist { max-width: 340px; font-size: 13px; color: var(--muted); }
+.song-album { flex: 3 1 0; min-width: 0; display: flex; font-size: 14px; color: var(--muted); }
+.song-album span { max-width: 180px; }
+.song .track-time { flex: 0 0 44px; text-align: right; }
+.add-btn {
+  flex: none; width: 40px; height: 40px; margin-left: 24px; padding: 0; border: 1px solid #3a3a3f; border-radius: 50%;
+  background: transparent; color: var(--text); display: flex; align-items: center; justify-content: center;
+}
+.add-btn:hover { background: var(--chip); }
+.add-btn.on { border-color: var(--accent); background: var(--accent); color: #fff; }
+.add-btn.on:hover { background: var(--accent-hover); }
+.add-btn:disabled { opacity: .5; cursor: default; }
+
+.find-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 180px), 1fr)); gap: 12px; margin: 0 -12px; }
+.find-card { min-width: 0; padding: 12px 12px 16px; display: flex; flex-direction: column; gap: 4px; }
+.find-card.round { align-items: center; padding: 16px 12px 18px; text-align: center; }
+.cover.find-cover { width: 100%; aspect-ratio: 1; margin-bottom: 10px; border-radius: 14px; }
+.find-card.round .find-cover { width: 148px; border-radius: 50%; }
+.find-name, .find-meta { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.find-name { font-size: 15px; font-weight: 800; letter-spacing: -0.02em; }
+.find-meta { font-size: 13px; color: var(--muted); }
+.retry { flex: none; margin: 18px auto 0; }
+
+/* 어느 플리에 담을지 고르는 팝업 */
+.modal-head .one-line { max-width: 100%; }
+.modal-head { min-width: 0; }
+.pick-list { display: flex; flex-direction: column; gap: 2px; max-height: min(46vh, 380px); overflow-y: auto; margin: 0 -10px; scrollbar-width: thin; scrollbar-color: #3a3a3f transparent; }
+.pick-row { flex: none; display: flex; align-items: center; gap: 12px; width: 100%; padding: 8px 10px; border: 0; border-radius: 14px; background: transparent; text-align: left; }
+.pick-row:hover { background: var(--line); }
+.pick-row:disabled { opacity: .5; }
+.pick-row:focus-visible { outline-offset: -2px; }
+.pick-new, .cover.pick-cover { flex: none; width: 48px; height: 48px; border-radius: 10px; }
+.pick-new { display: flex; align-items: center; justify-content: center; background: var(--chip); }
+.pick-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.pick-text .side-name { font-size: 15px; }
+.pick-on { flex: none; width: 24px; height: 24px; border-radius: 50%; background: var(--accent); color: #fff; display: flex; align-items: center; justify-content: center; }
+
 /* ───────────────────────────── 플리 화면 */
 
 .back { display: inline-flex; align-items: center; gap: 8px; height: 44px; font-size: 15px; font-weight: 600; color: var(--muted); align-self: flex-start; }
@@ -323,14 +402,14 @@ input::placeholder, textarea::placeholder { color: var(--faint); opacity: 1; }
 .track-spacer { flex: none; width: 4px; }
 
 /* 커서를 올리면 살짝 커지는 움직임: 표지 이미지와 그 옆 버튼들 */
-.card-cover, .hero-cover, .round-btn, .art-edit, .card .icon-btn {
+.card-cover, .hero-cover, .round-btn, .art-edit, .add-btn, .card .icon-btn {
   transition: transform .32s var(--ease), background-color .2s ease, color .2s ease;
 }
 @media (hover: hover) {
   .card-cover:hover, .hero-art:hover .hero-cover { transform: scale(1.04); }
-  .round-btn:hover, .art-edit:hover, .card .icon-btn:hover { transform: scale(1.12); }
+  .round-btn:hover, .art-edit:hover, .add-btn:hover:not(:disabled), .card .icon-btn:hover { transform: scale(1.12); }
 }
-.round-btn:active, .art-edit:active, .card .icon-btn:active { transform: scale(.96); }
+.round-btn:active, .art-edit:active, .add-btn:active, .card .icon-btn:active { transform: scale(.96); }
 
 /* ───────────────────────────── 팝업 */
 
@@ -448,6 +527,12 @@ textarea.input { height: auto; padding: 12px 14px; resize: none; line-height: 1.
 }
 
 @media (max-width: 560px) {
+  .search { max-width: none; }
+  .song { gap: 12px; }
+  .song-album { display: none; }
+  .add-btn { margin-left: 4px; }
+  .find-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .find-card.round .find-cover { width: min(128px, 100%); }
   .card { gap: 14px; padding: 12px; border-radius: 20px; }
   .cover.card-cover { width: 104px; height: 104px; border-radius: 14px; }
   .card-name { font-size: 20px; }
@@ -460,6 +545,6 @@ textarea.input { height: auto; padding: 12px 14px; resize: none; line-height: 1.
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .toast, .backdrop, .card-cover, .hero-cover, .round-btn, .art-edit, .card .icon-btn,
+  .toast, .backdrop, .card-cover, .hero-cover, .round-btn, .art-edit, .add-btn, .card .icon-btn,
   .app.side-anim .sidebar, .app.side-anim .main, .app.side-anim .side-full, .app.side-anim .side-rail { transition: none !important; }
 }
