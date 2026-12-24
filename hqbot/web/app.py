@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import os
 import re
@@ -47,7 +49,8 @@ MAX_BODY_BYTES = 64 * 1024  # 표지 사진을 뺀 나머지 요청은 짧은 �
 MAX_COVER_BYTES = 2 * 1024 * 1024  # 화면에서 줄여서 보내므로 보통 100KB 안팎이다
 COVER_NAME = re.compile(r"\d{1,18}-[0-9a-f]{12}\.(?:jpg|png|webp)")
 COVER_TYPES = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
-PAGE_PATH = re.compile(r"/(?:mine|playlist/\d{1,15})?")  # 로그인 뒤 돌아갈 수 있는 화면
+PLAYLIST_CODE = re.compile(r"PL[0-9A-Za-z]{12}")
+PAGE_PATH = re.compile(r"/(?:library|playlist\?list=PL[0-9A-Za-z]{12})?")  # 로그인 뒤 돌아갈 수 있는 화면
 NEXT_COOKIE = "hq_next"
 FONT_STYLES = "https://fonts.googleapis.com"
 FONT_FILES = "https://fonts.gstatic.com"
@@ -66,6 +69,24 @@ CSP = "; ".join(
         "form-action 'self'",
     ]
 )
+
+
+CODE_LETTERS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def playlist_code(guild_id: int, playlist_id: int) -> str:
+    """플레이리스트 주소에 쓰는 고유 번호(예: PLx3Kd9…).
+
+    번호에서 계산해 내므로 따로 저장하지 않고, 같은 플레이리스트는 언제나 같은 값이 나온다.
+    주소를 보기 좋게 하려는 것이지 비밀이 아니다. 볼 수 있는지는 로그인과 서버 멤버 확인이 정한다.
+    """
+    digest = hmac.new(b"muzip playlist address", f"{guild_id}:{playlist_id}".encode(), hashlib.sha256).digest()
+    number = int.from_bytes(digest, "big")
+    letters = []
+    for _ in range(12):
+        number, rest = divmod(number, len(CODE_LETTERS))
+        letters.append(CODE_LETTERS[rest])
+    return "PL" + "".join(letters)
 
 
 class BotNotReady(Exception):
@@ -155,6 +176,7 @@ class Dashboard:
     def playlist_json(self, playlist: Playlist, viewer: WebSession, covers: list[str]) -> dict[str, Any]:
         return {
             "id": playlist.id,
+            "code": playlist_code(playlist.guild_id, playlist.id),
             "name": playlist.name,
             "description": playlist.description,
             "owner": {"id": str(playlist.owner_id), "name": playlist.owner_name},
@@ -186,6 +208,14 @@ class Dashboard:
         response = web.FileResponse(STATIC_DIR / "index.html")
         response.headers["Cache-Control"] = "no-cache"
         return response
+
+    async def old_library(self, request: web.Request) -> web.StreamResponse:
+        raise web.HTTPFound("/library")
+
+    async def old_playlist(self, request: web.Request) -> web.StreamResponse:
+        """예전 주소(/playlist/3)를 새 주소로 넘긴다. 있는 번호인지는 알려 주지 않는다."""
+        code = playlist_code(self.guild_id, int(request.match_info["playlist_id"]))
+        raise web.HTTPFound(f"/playlist?list={code}")
 
     # --------------------------------------------------------------- auth
 
@@ -287,7 +317,13 @@ class Dashboard:
 
     async def playlist(self, request: web.Request) -> web.StreamResponse:
         viewer = await self.member_session(request)
-        playlist = self.store.get_playlist_by_id(self.guild_id, self._number(request, "playlist_id"))
+        wanted = request.match_info["playlist_id"]
+        if PLAYLIST_CODE.fullmatch(wanted):  # 주소에 적힌 고유 번호로 찾기
+            playlist = next(
+                (p for p in self.store.list_playlists(self.guild_id) if playlist_code(p.guild_id, p.id) == wanted), None
+            )
+        else:
+            playlist = self.store.get_playlist_by_id(self.guild_id, self._number(request, "playlist_id"))
         if playlist is None:
             raise json_error(404, "플레이리스트를 찾을 수 없습니다.", "not_found")
         return web.json_response(self.detail_json(playlist, viewer))
@@ -508,8 +544,10 @@ def create_app(
 
     app = web.Application(middlewares=[security_middleware(dashboard.origin)], client_max_size=MAX_BODY_BYTES)
     app.router.add_get("/", dashboard.index)
-    app.router.add_get("/mine", dashboard.index)
-    app.router.add_get("/playlist/{playlist_id:\\d{1,15}}", dashboard.index)
+    app.router.add_get("/library", dashboard.index)
+    app.router.add_get("/playlist", dashboard.index)
+    app.router.add_get("/mine", dashboard.old_library)
+    app.router.add_get("/playlist/{playlist_id:\\d{1,15}}", dashboard.old_playlist)
     app.router.add_get("/covers/{name}", dashboard.cover_file)
     app.router.add_get("/auth/login", dashboard.login)
     app.router.add_get("/auth/callback", dashboard.callback)

@@ -254,6 +254,11 @@ function sortToggle(page, onChange) {
   return el("div", { class: "toggle", role: "group", "aria-label": "정렬" }, button("new", "최신순"), button("old", "오래된 순"));
 }
 
+// 플리 주소. 숫자 번호 대신 플리마다 다른 고유 번호를 쓴다
+function playlistPath(p) {
+  return `/playlist?list=${p.code}`;
+}
+
 function sorted(list, page) {
   const copy = [...list].sort((a, b) => b.updated_at - a.updated_at || b.id - a.id);
   return state.sort[page] === "old" ? copy.reverse() : copy;
@@ -279,10 +284,19 @@ function setSideOpen(open) {
       // 저장하지 못해도 이번 화면에서는 그대로 동작한다
     }
   }
+  animateSide();
   applyShell();
-  renderSidebar();
-  const target = [...document.querySelectorAll("#sidebar .icon-btn, #topline .icon-btn")].find((b) => b.offsetParent !== null);
-  if (target) target.focus();
+  if (NARROW.matches) document.querySelector(open ? "#sidebar .icon-btn" : "#topline .icon-btn")?.focus({ preventScroll: true });
+}
+
+// 움직임은 접고 펼 때만 켠다(처음 열 때나 창 크기를 바꿀 때 미끄러지지 않도록)
+let sideTimer = null;
+function animateSide() {
+  const app = $("app");
+  app.classList.add("side-anim");
+  void app.offsetWidth; // 지금 모양을 출발점으로 삼는다
+  clearTimeout(sideTimer);
+  sideTimer = setTimeout(() => app.classList.remove("side-anim"), 600);
 }
 
 function isMember() {
@@ -294,21 +308,33 @@ function applyShell() {
   app.classList.toggle("gated", !isMember());
   app.classList.toggle("side-open", state.sideOpen && isMember());
   app.classList.toggle("side-mini", !state.sideOpen && isMember());
+  syncSidebar();
 }
 
-function sideToggle(open) {
+// 지금 안 보이는 쪽은 눌리거나 초점을 받지 않게 한다
+function syncSidebar() {
+  const side = $("sidebar");
+  const full = side.querySelector(".side-full");
+  if (!full) return;
+  const open = state.sideOpen;
+  side.inert = NARROW.matches && !open;
+  full.inert = !open;
+  side.querySelector(".side-rail").inert = open;
+  const button = side.querySelector(".icon-btn");
+  button.setAttribute("aria-label", open ? "사이드바 닫기" : "사이드바 열기");
+  button.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function sideToggle() {
   return el(
     "button",
-    {
-      class: "icon-btn", type: "button", "aria-label": open ? "사이드바 닫기" : "사이드바 열기",
-      "aria-expanded": open ? "true" : "false", onclick: () => setSideOpen(!open),
-    },
+    { class: "icon-btn", type: "button", "aria-label": "사이드바 열기", onclick: () => setSideOpen(!state.sideOpen) },
     icon("menu", 22),
   );
 }
 
 function renderTopline() {
-  $("topline").replaceChildren(sideToggle(false), brand());
+  $("topline").replaceChildren(sideToggle(), brand()); // 좁은 화면에서만 보인다
 }
 
 function renderSidebar() {
@@ -318,21 +344,8 @@ function renderSidebar() {
     return;
   }
   const route = currentRoute();
-  if (!state.sideOpen) {
-    // 접힌 상태: 메뉴 버튼과 화면 아이콘만 세로로
-    const railItem = (href, name, label, active) =>
-      el("a", { class: `rail-item ${active ? "active" : ""}`, href, "aria-current": active ? "page" : null }, icon(name, 22), el("span", { text: label }));
-    side.replaceChildren(
-      el("div", { class: "side-head" }, sideToggle(false)),
-      el(
-        "nav",
-        { class: "rail", "aria-label": "화면" },
-        railItem("/", "home", "홈", route.page === "home"),
-        railItem("/mine", "list", "내 플리", route.page === "mine"),
-      ),
-    );
-    return;
-  }
+  const railItem = (href, name, label, active) =>
+    el("a", { class: `rail-item ${active ? "active" : ""}`, href, "aria-current": active ? "page" : null }, icon(name, 22), el("span", { text: label }));
   const navItem = (href, name, label, active) =>
     el("a", { class: `nav-item ${active ? "active" : ""}`, href, "aria-current": active ? "page" : null }, icon(name, 18), label);
 
@@ -345,7 +358,7 @@ function renderSidebar() {
       ? list.map((p) =>
           el(
             "a",
-            { class: `side-item ${route.id === p.id ? "active" : ""}`, href: `/playlist/${p.id}` },
+            { class: `side-item ${route.code === p.code ? "active" : ""}`, href: playlistPath(p) },
             playlistCover(p, "side-cover"),
             el(
               "span",
@@ -358,20 +371,22 @@ function renderSidebar() {
       : el("p", { class: "side-empty", text: "아직 만든 플리가 없어요." });
   }
 
-  side.replaceChildren(
-    el("div", { class: "side-head" }, sideToggle(true), brand()),
+  // 펼친 메뉴
+  const full = el(
+    "div",
+    { class: "side-full" },
     el(
       "nav",
       { class: "nav", "aria-label": "화면" },
       navItem("/", "home", "홈", route.page === "home"),
-      navItem("/mine", "list", "내 플리", route.page === "mine"),
+      navItem("/library", "list", "내 플리", route.page === "mine"),
     ),
     el(
       "div",
       { class: "side-lists" },
       el("hr", { class: "divider" }),
       el("button", { class: "new-btn", type: "button", onclick: () => openEditor(null) }, icon("plus", 16, 2.6), "새 재생목록"),
-      mine,
+      el("div", { class: "side-scroll" }, mine),
     ),
     el(
       "div",
@@ -381,6 +396,20 @@ function renderSidebar() {
       el("button", { class: "link-btn", type: "button", onclick: logout, text: "로그아웃" }),
     ),
   );
+  // 접었을 때 남는 아이콘 줄
+  const rail = el(
+    "nav",
+    { class: "side-rail", "aria-label": "화면" },
+    railItem("/", "home", "홈", route.page === "home"),
+    railItem("/library", "list", "내 플리", route.page === "mine"),
+  );
+  const scrolled = side.querySelector(".side-scroll")?.scrollTop || 0;
+  side.replaceChildren(
+    el("div", { class: "side-top" }, sideToggle(), brand()), // 접어도 펴도 제자리에 있다
+    el("div", { class: "side-clip" }, full, rail),
+  );
+  side.querySelector(".side-scroll").scrollTop = scrolled;
+  syncSidebar();
 }
 
 // ---------------------------------------------------------------- 로그인 안내
@@ -396,7 +425,8 @@ function gate(...children) {
 
 function renderLoginGate() {
   // 로그인하면 보려던 화면으로 돌아온다
-  const next = location.pathname === "/" ? "" : `?next=${encodeURIComponent(location.pathname)}`;
+  const page = location.pathname + (location.pathname === "/playlist" ? location.search : "");
+  const next = page === "/" ? "" : `?next=${encodeURIComponent(page)}`;
   $("content").replaceChildren(
     gate(
       el("h1", { class: "sr-only", text: "muzip 로그인" }),
@@ -439,7 +469,7 @@ function voteCount(kind, count) {
 function homeCard(p) {
   return el(
     "a",
-    { class: "card", href: `/playlist/${p.id}` },
+    { class: "card", href: playlistPath(p) },
     playlistCover(p, "card-cover"),
     el(
       "span",
@@ -500,7 +530,7 @@ function renderHome() {
 // ---------------------------------------------------------------- 내 플리
 
 function mineCard(p) {
-  const link = `/playlist/${p.id}`;
+  const link = playlistPath(p);
   return el(
     "div",
     { class: "card" },
@@ -634,7 +664,7 @@ function showPlaylist(p) {
   const roundButton = (name, label, onclick) =>
     el("button", { class: "round-btn", type: "button", "aria-label": label, onclick }, icon(name, 18));
   content.replaceChildren(
-    el("a", { class: "back", href: p.mine ? "/mine" : "/" }, icon("back", 18, 2.2), p.mine ? "내 플리" : "홈"),
+    el("a", { class: "back", href: p.mine ? "/library" : "/" }, icon("back", 18, 2.2), p.mine ? "내 플리" : "홈"),
     el(
       "section",
       { class: "hero" },
@@ -679,7 +709,7 @@ function showPlaylist(p) {
 }
 
 async function copyLink(p) {
-  const url = `${location.origin}/playlist/${p.id}`;
+  const url = location.origin + playlistPath(p);
   try {
     await navigator.clipboard.writeText(url);
     toast("링크를 복사했어요");
@@ -688,15 +718,15 @@ async function copyLink(p) {
   }
 }
 
-async function renderPlaylist(id) {
-  if (shownPlaylist && shownPlaylist.id === id) showPlaylist(shownPlaylist); // 받아 둔 것을 먼저 보여 준다
+async function renderPlaylist(code) {
+  if (shownPlaylist && shownPlaylist.code === code) showPlaylist(shownPlaylist); // 받아 둔 것을 먼저 보여 준다
   else $("content").replaceChildren(el("div", { class: "loading", text: "불러오는 중…" }));
   let p;
   try {
-    p = await api(`/api/playlists/${id}`);
+    p = await api(`/api/playlists/${code}`);
   } catch (error) {
     if (await handleAuthError(error)) return;
-    if (currentRoute().id !== id) return;
+    if (currentRoute().code !== code) return;
     shownPlaylist = null;
     $("banner").replaceChildren();
     $("content").replaceChildren(
@@ -705,7 +735,7 @@ async function renderPlaylist(id) {
     );
     return;
   }
-  if (currentRoute().id !== p.id) return; // 그 사이 다른 화면으로 이동했다
+  if (currentRoute().code !== p.code) return; // 그 사이 다른 화면으로 이동했다
   showPlaylist(p);
 }
 
@@ -714,13 +744,13 @@ async function removeTrack(p, t, button) {
   try {
     const query = t.video_id ? `?video=${encodeURIComponent(t.video_id)}` : "";
     const updated = await api(`/api/playlists/${p.id}/tracks/${t.position}${query}`, { method: "DELETE" });
-    if (currentRoute().id === p.id) showPlaylist(updated);
+    if (currentRoute().code === p.code) showPlaylist(updated);
     await loadPlaylists();
     renderSidebar();
   } catch (error) {
     if (await handleAuthError(error)) return;
     toast(errorText(error));
-    if (currentRoute().id === p.id) renderPlaylist(p.id);
+    if (currentRoute().code === p.code) renderPlaylist(p.code);
   }
 }
 
@@ -780,8 +810,8 @@ function openEditor(playlist) {
       closeModal();
       shownPlaylist = saved;
       await loadPlaylists();
-      if (currentRoute().id === saved.id) render();
-      else go(`/playlist/${saved.id}`);
+      if (currentRoute().code === saved.code) render();
+      else go(playlistPath(saved));
     } catch (error) {
       if (await handleAuthError(error)) return;
       busy = false;
@@ -958,9 +988,9 @@ function openDelete(playlist) {
     if (shownPlaylist && shownPlaylist.id === playlist.id) shownPlaylist = null;
     await loadPlaylists();
     openDeleted(playlist.name);
-    if (currentRoute().id === playlist.id) {
+    if (currentRoute().code === playlist.code) {
       keepModal = true; // 화면을 옮겨도 "삭제했어요" 팝업은 남긴다
-      go("/mine");
+      go("/library");
     } else {
       render();
     }
@@ -1013,11 +1043,12 @@ function openDeleted(name) {
 // ---------------------------------------------------------------- 흐름
 
 function currentRoute() {
-  const path = location.pathname;
-  const match = path.match(/^\/playlist\/(\d{1,15})$/);
-  if (match) return { page: "playlist", id: Number(match[1]) };
-  if (path === "/mine") return { page: "mine", id: null };
-  return { page: "home", id: null };
+  if (location.pathname === "/playlist") {
+    const code = new URLSearchParams(location.search).get("list") || "";
+    return { page: "playlist", code: /^PL[0-9A-Za-z]{12}$/.test(code) ? code : "0" }; // 0번은 없으므로 "찾을 수 없어요" 가 나온다
+  }
+  if (location.pathname === "/library") return { page: "mine", code: null };
+  return { page: "home", code: null };
 }
 
 let keepModal = false;
@@ -1025,7 +1056,10 @@ let keepModal = false;
 function routeChanged() {
   if (!keepModal) closeModal();
   keepModal = false;
-  if (NARROW.matches && state.sideOpen) state.sideOpen = false; // 좁은 화면에서는 이동하면 메뉴를 접는다
+  if (NARROW.matches && state.sideOpen) {
+    state.sideOpen = false; // 좁은 화면에서는 이동하면 메뉴를 접는다
+    animateSide();
+  }
   render();
   $("content").focus({ preventScroll: true });
   window.scrollTo(0, 0);
@@ -1033,7 +1067,7 @@ function routeChanged() {
 
 // 주소를 바꾸고(새로고침 없이) 그 화면을 그린다
 function go(path) {
-  if (path !== location.pathname) history.pushState(null, "", path);
+  if (path !== location.pathname + location.search) history.pushState(null, "", path);
   routeChanged();
 }
 
@@ -1062,7 +1096,7 @@ function render() {
   const me = state.me;
   if (!me || !me.logged_in) return renderLoginGate();
   if (!me.member) return renderNotMember();
-  if (route.page === "playlist") return renderPlaylist(route.id);
+  if (route.page === "playlist") return renderPlaylist(route.code);
   if (route.page === "mine") return renderMine();
   return renderHome();
 }
@@ -1096,9 +1130,12 @@ function showLoginProblem() {
 }
 
 async function start() {
-  // 예전 방식의 주소(샵 기호 뒤에 화면 이름)로 들어오면 새 주소로 바꿔 준다
+  // 예전 방식의 주소(샵 기호 뒤에 화면 이름)로 들어오면 서버가 새 주소로 넘겨 준다
   const old = location.hash.match(/^#(\/(?:mine|playlist\/\d{1,15})?)$/);
-  if (old) history.replaceState(null, "", old[1] + location.search);
+  if (old) {
+    location.replace(old[1]);
+    return;
+  }
   showLoginProblem();
   try {
     await loadMe();
@@ -1125,10 +1162,18 @@ document.addEventListener("click", (event) => {
   if (!link || link.target || link.origin !== location.origin) return;
   if (link.pathname.startsWith("/auth/") || link.pathname.startsWith("/static/") || link.pathname.startsWith("/covers/")) return;
   event.preventDefault();
-  go(link.pathname);
+  go(link.pathname + link.search);
 });
 
 $("backdrop").addEventListener("click", () => setSideOpen(false));
+NARROW.addEventListener("change", () => {
+  state.sideOpen = readSideOpen(); // 창을 줄이거나 늘려 모양이 바뀌면 그 크기의 기본 상태로
+  applyShell();
+});
+// 접은 상태에서 화면을 내리면 로고가 내용을 가리지 않게 숨긴다
+const markScrolled = () => $("app").classList.toggle("scrolled", window.scrollY > 12);
+window.addEventListener("scroll", markScrolled, { passive: true });
+markScrolled();
 $("modal").addEventListener("click", (event) => {
   if (event.target === $("modal")) closeModal(); // 팝업 바깥을 누르면 닫는다
 });

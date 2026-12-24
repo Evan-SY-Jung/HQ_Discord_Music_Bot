@@ -14,7 +14,7 @@ from hqbot.config import Config
 from hqbot.models import Track
 from hqbot.store import Store
 from hqbot.web import app as app_module
-from hqbot.web.app import BotNotReady, MemberInfo, create_app
+from hqbot.web.app import BotNotReady, MemberInfo, PLAYLIST_CODE, create_app, playlist_code
 from hqbot.web.discord_oauth import OAuthError, avatar_url
 
 URL = "http://localhost:8080"
@@ -108,8 +108,8 @@ async def test_page_loads_and_everything_else_needs_login(site):
     for asset in ("/static/app.js", "/static/app.css", "/static/muzip-02/header-44-on-dark.svg", "/static/muzip-02/header-34-on-dark.svg",
                   "/static/muzip-02/muzip-02-hq-on-dark.svg", "/static/muzip-02/favicon.svg", "/static/muzip-02/favicon.ico"):
         assert (await site.client.get(asset)).status == 200
-    # 화면 주소(/mine, /playlist/3)는 모두 같은 첫 화면을 준다. 내용은 로그인해야 받을 수 있다.
-    for path in ("/mine", "/playlist/3"):
+    # 화면 주소(/library, /playlist?list=…)는 모두 같은 첫 화면을 준다. 내용은 로그인해야 받을 수 있다.
+    for path in ("/library", "/playlist?list=PLabcdefghijkl", "/playlist"):
         deep = await site.client.get(path)
         assert deep.status == 200 and "<title>muzip</title>" in await deep.text(), path
     for path in ("/playlist/abc", "/playlist/3/extra", "/nothing", "/playlist/"):
@@ -422,14 +422,61 @@ async def test_writes_need_login_membership_and_a_same_site_request(site):
     assert len(site.store.playlist_tracks(mine.id)) == 2
 
 
+# ---------------------------------------------------------------- 플레이리스트 고유 번호
+
+
+async def test_each_playlist_has_its_own_stable_address(site):
+    first, _ = site.store.save_playlist(GUILD, OWNER, "에반", "드라이브", songs(1, 2))
+    second, _ = site.store.save_playlist(GUILD, OTHER, "친구", "새벽", songs(3))
+    elsewhere, _ = site.store.save_playlist(GUILD + 1, OWNER, "에반", "다른 서버", songs(4))
+    await login(site)
+    listing = (await (await site.client.get("/api/playlists")).json())["playlists"]
+    codes = {p["name"]: p["code"] for p in listing}
+    assert len(set(codes.values())) == 2 and all(PLAYLIST_CODE.fullmatch(code) for code in codes.values())
+
+    detail = await (await site.client.get(f"/api/playlists/{codes['드라이브']}")).json()
+    assert (detail["id"], detail["name"], len(detail["tracks"])) == (first.id, "드라이브", 2)
+    assert (await (await site.client.get(f"/api/playlists/{codes['새벽']}")).json())["id"] == second.id
+
+    # 이름을 고치거나 곡을 다시 저장해도 주소는 그대로다
+    await site.client.patch(f"/api/playlists/{first.id}", json={"name": "퇴근길", "description": ""}, headers=SAME_SITE)
+    assert (await (await site.client.get(f"/api/playlists/{codes['드라이브']}")).json())["name"] == "퇴근길"
+
+    # 다른 서버의 것, 없는 것, 이상한 값은 찾을 수 없다
+    for wanted in (playlist_code(GUILD + 1, elsewhere.id), playlist_code(GUILD, 999), "PLabc", "PL" + "a" * 13, "x"):
+        missing = await site.client.get(f"/api/playlists/{wanted}")
+        assert missing.status == 404 and (await missing.json())["code"] == "not_found", wanted
+
+
+async def test_playlist_codes_do_not_collide_or_change():
+    codes = {playlist_code(GUILD, n) for n in range(1, 5001)}
+    assert len(codes) == 5000
+    assert playlist_code(1000, 3) == playlist_code(1000, 3) != playlist_code(1001, 3)
+    assert playlist_code(1000, 3) == "PLfmJAhVuJaNjZ"  # 바뀌면 이미 나눈 링크가 모두 깨진다
+
+
+async def test_old_addresses_lead_to_the_new_ones(site):
+    mine, _ = site.store.save_playlist(GUILD, OWNER, "에반", "드라이브", songs(1))
+    moved = await site.client.get(f"/playlist/{mine.id}", allow_redirects=False)
+    assert moved.status == 302 and moved.headers["Location"] == f"/playlist?list={playlist_code(GUILD, mine.id)}"
+    library = await site.client.get("/mine", allow_redirects=False)
+    assert library.status == 302 and library.headers["Location"] == "/library"
+
+
+async def test_playlist_by_code_needs_login(site):
+    mine, _ = site.store.save_playlist(GUILD, OWNER, "에반", "드라이브", songs(1))
+    refused = await site.client.get(f"/api/playlists/{playlist_code(GUILD, mine.id)}")
+    assert refused.status == 401
+
+
 # ---------------------------------------------------------------- 로그인 뒤 보려던 화면으로
 
 
 async def test_login_returns_to_the_page_that_was_asked_for(site):
-    start = await site.client.get("/auth/login?next=/playlist/12", allow_redirects=False)
+    start = await site.client.get("/auth/login", params={"next": "/playlist?list=PLabcdefABC123"}, allow_redirects=False)
     state = parse_qs(urlsplit(start.headers["Location"]).query)["state"][0]
     back = await site.client.get(f"/auth/callback?code=abc&state={state}", allow_redirects=False)
-    assert back.status == 302 and back.headers["Location"] == "/playlist/12"
+    assert back.status == 302 and back.headers["Location"] == "/playlist?list=PLabcdefABC123"
 
     # 그다음 로그인은 다시 홈으로 간다(지난 주소가 남지 않는다)
     again = await login(site)
@@ -438,6 +485,7 @@ async def test_login_returns_to_the_page_that_was_asked_for(site):
 
 async def test_login_never_sends_people_to_another_site(site):
     for wanted in ("https://evil.example", "//evil.example", "/\\evil.example", "/playlist/1/../../x",
+                   "/playlist?list=PLabcdefABC123&x=1", "/playlist?list=PL../../abc12", "/library/../x",
                    "/auth/logout", "/api/me", "/mine?x=1", "/playlist/1#x", "javascript:alert(1)", ""):
         start = await site.client.get("/auth/login", params={"next": wanted}, allow_redirects=False)
         state = parse_qs(urlsplit(start.headers["Location"]).query)["state"][0]

@@ -8,6 +8,7 @@
   --field: #18181a;
   --chip: #2a2a2e;
   --chip-hover: #34343a;
+  --side-hover: #242428;   /* 사이드바에서 커서를 올렸을 때 */
   --line: #26262a;
   --line-soft: #1f1f22;
   --text: #f5f5f5;
@@ -20,6 +21,9 @@
   --accent-soft: #8c9bff;  /* 같은 계열의 밝은 색. 검정 위의 작은 글자 */
   --red: #f04438;
   --red-strong: #d92d20;
+  --ease: cubic-bezier(.32, .72, 0, 1);  /* 빠르게 출발해 길게 멈추는 움직임 */
+  --side-ease: cubic-bezier(.45, .05, .15, 1); /* 사이드바: 천천히 출발해 천천히 멈춘다 */
+  --side-time: .5s;
   color-scheme: dark;
 }
 
@@ -59,22 +63,44 @@ svg { flex: none; }
 .app { display: flex; min-height: 100vh; min-height: 100dvh; }
 
 .sidebar {
-  flex: 0 0 272px; width: 272px;
-  position: sticky; top: 0; align-self: flex-start; height: 100vh; height: 100dvh; overflow-y: auto;
+  flex: 0 0 272px; width: 272px; z-index: 2;
+  position: sticky; top: 0; align-self: flex-start; height: 100vh; height: 100dvh;
   background: var(--side); border-right: 1px solid var(--line-soft);
-  padding: 28px 18px; display: flex; flex-direction: column; gap: 20px;
 }
 .app.gated .sidebar, .app:not(.side-open):not(.side-mini) .sidebar { display: none; }
-/* 접힌 사이드바: 아이콘만 세로로 */
-.app.side-mini .sidebar { flex-basis: 88px; width: 88px; padding: 28px 8px; }
-.app.side-mini .side-head { justify-content: center; padding: 0; }
-.rail { display: flex; flex-direction: column; gap: 6px; }
+/* 메뉴 버튼과 로고: 접어도 펴도 제자리 */
+.side-top { position: absolute; z-index: 1; top: 28px; left: 20px; display: flex; align-items: center; gap: 10px; height: 44px; }
+.side-clip { position: absolute; inset: 0; overflow: hidden; }
+.side-full {
+  position: absolute; top: 0; bottom: 0; left: 0; width: 271px; padding: 92px 18px 28px; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 20px;
+}
+.side-rail {
+  position: absolute; top: 0; left: 0; width: 81px; padding: 92px 6px 28px; display: flex; flex-direction: column; gap: 6px;
+}
 .rail-item {
   display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 12px 4px 10px; border-radius: 14px;
-  font-size: 11px; color: var(--muted); text-align: center;
+  font-size: 11px; color: var(--muted); text-align: center; white-space: nowrap;
 }
-.rail-item:hover { background: var(--field); }
 .rail-item.active { background: var(--field); color: var(--text); font-weight: 700; }
+.rail-item:hover { background: var(--side-hover); }
+
+/* 접힌 사이드바: 아이콘 줄만 남고 바탕이 본문과 이어진다 */
+.app.side-mini .sidebar { flex-basis: 82px; width: 82px; background: transparent; border-color: transparent; }
+.app.side-mini .side-full { opacity: 0; visibility: hidden; transform: translateX(-36px); }
+.app.side-open .side-rail { opacity: 0; visibility: hidden; transform: translateX(12px); }
+
+/* 접고 펴는 움직임. 폭은 천천히 이어지고, 내용은 겹치지 않게 앞뒤로 나뉘어 바뀐다 */
+.app.side-anim .sidebar { transition: flex-basis var(--side-time) var(--side-ease), width var(--side-time) var(--side-ease), background-color var(--side-time) ease, border-color var(--side-time) ease, transform var(--side-time) var(--side-ease), visibility 0s; }
+.app.side-anim .main { transition: padding-top var(--side-time) var(--side-ease); }
+.app.side-anim .side-full { transition: opacity .3s ease .08s, transform var(--side-time) var(--side-ease), visibility 0s; }
+.app.side-anim .side-rail { transition: opacity .28s ease .18s, transform var(--side-time) var(--side-ease), visibility 0s; }
+.app.side-anim.side-mini .side-full { transition: opacity .18s ease, transform var(--side-time) var(--side-ease), visibility 0s .2s; }
+.app.side-anim.side-open .side-rail { transition: opacity .12s ease, transform var(--side-time) var(--side-ease), visibility 0s .14s; }
+
+/* 접은 채로 화면을 내리면 로고는 숨는다 */
+.side-top .brand { transition: opacity .2s ease, visibility 0s; }
+.app.side-mini.scrolled .side-top .brand { opacity: 0; visibility: hidden; transition: opacity .2s ease, visibility 0s .2s; }
 .backdrop { display: none; }
 
 .main {
@@ -84,13 +110,12 @@ svg { flex: none; }
 .content { display: flex; flex-direction: column; gap: 40px; min-width: 0; }
 .content.tight { gap: 32px; }
 
-.topline { display: none; align-items: center; gap: 10px; min-height: 44px; margin: -14px 0 -8px; }
-.app:not(.side-open):not(.gated) .topline { display: flex; }
-.topline .icon-btn { display: none; } /* 넓은 화면에서는 메뉴 버튼이 접힌 사이드바에 있다 */
+.app.side-mini .main { padding-top: 94px; } /* 위쪽에 로고 자리를 비운다 */
+.topline { display: none; align-items: center; gap: 10px; min-height: 44px; margin: -14px 0 -8px -8px; } /* 좁은 화면 전용 */
 
 /* 플리 화면 위쪽에 깔리는 표지 색 */
 .banner {
-  position: absolute; top: 0; left: 0; right: 0; height: 460px; z-index: -1; overflow: hidden; pointer-events: none;
+  position: absolute; top: 0; left: -82px; right: 0; height: 460px; z-index: -1; overflow: hidden; pointer-events: none;
   -webkit-mask-image: linear-gradient(to bottom, #000 0%, rgba(0, 0, 0, .6) 40%, transparent 100%);
   mask-image: linear-gradient(to bottom, #000 0%, rgba(0, 0, 0, .6) 40%, transparent 100%);
 }
@@ -104,42 +129,48 @@ svg { flex: none; }
 
 /* ───────────────────────────── 사이드바 */
 
-.side-head { display: flex; align-items: center; gap: 10px; min-height: 44px; }
 .brand { display: flex; align-items: center; border-radius: 8px; }
 .logo { display: block; width: 145px; height: 44px; } /* 헤더용 로고: 이 크기 그대로 써야 또렷하다 */
-.side-head .icon-btn, .topline .icon-btn { width: 40px; height: 40px; border-radius: 50%; color: var(--text); }
+.side-top .icon-btn, .topline .icon-btn { width: 40px; height: 40px; border-radius: 50%; color: var(--text); }
 
 .icon-btn {
   width: 34px; height: 34px; padding: 0; border: 0; border-radius: 9px; background: transparent; color: var(--muted);
   display: flex; align-items: center; justify-content: center;
 }
 .icon-btn:hover { background: var(--field); color: var(--text); }
+.side-top .icon-btn:hover, .topline .icon-btn:hover { background: var(--side-hover); }
 
 .nav { display: flex; flex-direction: column; gap: 2px; }
 .nav-item {
   display: flex; align-items: center; gap: 12px; height: 42px; padding: 0 12px; border-radius: 12px;
   font-size: 15px; color: var(--muted);
 }
-.nav-item:hover { background: var(--field); }
 .nav-item.active { background: var(--field); color: var(--text); font-weight: 700; }
+.nav-item:hover { background: var(--side-hover); }
 
-.side-lists { display: flex; flex-direction: column; gap: 2px; }
+.side-lists { flex: 1 1 0; min-height: 180px; display: flex; flex-direction: column; gap: 2px; }
+.side-scroll {
+  flex: 1 1 0; min-height: 0; overflow-y: auto; margin: 0 -8px; padding: 0 8px; scrollbar-width: thin; scrollbar-color: #3a3a3f transparent;
+  display: flex; flex-direction: column; gap: 2px;
+}
+.side-scroll > * { flex: none; }
 .divider { width: 100%; height: 1px; margin: 0 0 10px; border: 0; background: var(--line); }
 .new-btn {
   display: flex; align-items: center; justify-content: center; gap: 7px; width: 100%; padding: 9px 14px;
-  margin-bottom: 6px; border: 0; border-radius: 10px; background: var(--chip); color: var(--text);
+  margin-bottom: 8px; border: 0; border-radius: 999px; background: var(--chip); color: var(--text);
   font-size: 14px; font-weight: 700; line-height: 1.4;
 }
-.new-btn:hover { background: var(--chip-hover); }
+.new-btn:hover { background: #3d3d44; }
 .side-item { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 12px; }
-.side-item:hover, .side-item.active { background: var(--field); }
+.side-item.active { background: var(--field); }
+.side-item:hover { background: var(--side-hover); }
 .side-text { min-width: 0; display: flex; flex-direction: column; }
 .side-name { font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .side-count { font-size: 12px; color: var(--muted); }
 .side-empty { padding: 8px 10px; font-size: 13px; color: var(--dim); line-height: 1.5; }
 
 .side-user {
-  margin-top: auto; display: flex; align-items: center; gap: 10px; padding: 14px 10px 0;
+  flex: none; display: flex; align-items: center; gap: 10px; padding: 14px 10px 0;
   border-top: 1px solid var(--line-soft);
 }
 .avatar {
@@ -290,6 +321,16 @@ input::placeholder, textarea::placeholder { color: var(--faint); opacity: 1; }
 .track-remove:disabled { opacity: .4; cursor: default; }
 .track-spacer { flex: none; width: 4px; }
 
+/* 커서를 올리면 살짝 커지는 움직임: 표지 이미지와 그 옆 버튼들 */
+.card-cover, .hero-cover, .round-btn, .art-edit, .card .icon-btn {
+  transition: transform .32s var(--ease), background-color .2s ease, color .2s ease;
+}
+@media (hover: hover) {
+  .card-cover:hover, .hero-art:hover .hero-cover { transform: scale(1.04); }
+  .round-btn:hover, .art-edit:hover, .card .icon-btn:hover { transform: scale(1.12); }
+}
+.round-btn:active, .art-edit:active, .card .icon-btn:active { transform: scale(.96); }
+
 /* ───────────────────────────── 팝업 */
 
 .modal {
@@ -377,14 +418,26 @@ textarea.input { height: auto; padding: 12px 14px; resize: none; line-height: 1.
 /* ───────────────────────────── 좁은 화면 */
 
 @media (max-width: 900px) {
-  .sidebar {
+  /* 사이드바가 왼쪽에서 미끄러져 나온다 */
+  .sidebar, .app.side-mini .sidebar {
     position: fixed; z-index: 20; left: 0; top: 0; bottom: 0; width: min(272px, 86vw);
+    background: var(--side); border-color: var(--line-soft);
   }
-  .app.side-open:not(.gated) .backdrop { display: block; position: fixed; inset: 0; z-index: 19; background: rgba(0, 0, 0, .6); }
-  .app.side-mini .sidebar { display: none; } /* 좁은 화면에서는 접으면 완전히 숨긴다 */
-  .app:not(.gated) .topline { display: flex; margin-left: -8px; }
-  .topline .icon-btn { display: flex; }
-  .main { padding: 28px 20px 48px; }
+  .side-full { width: 100%; }
+  .app.side-mini .sidebar { transform: translateX(-100%); visibility: hidden; }
+  .app.side-mini .side-full { opacity: 1; visibility: inherit; transform: none; }
+  .app.side-anim.side-mini .side-full { transition: none; }
+  .app.side-anim.side-mini .sidebar { transition: transform var(--side-time) var(--side-ease), visibility 0s var(--side-time); }
+  .side-rail { display: none; }
+  .app.side-mini.scrolled .side-top .brand { opacity: 1; visibility: inherit; }
+  .app:not(.gated) .backdrop {
+    display: block; position: fixed; inset: 0; z-index: 19; background: rgba(0, 0, 0, .6);
+    opacity: 0; visibility: hidden; transition: opacity .3s ease, visibility 0s .3s;
+  }
+  .app.side-open:not(.gated) .backdrop { opacity: 1; visibility: visible; transition: opacity .3s ease, visibility 0s; }
+  .app:not(.gated) .topline { display: flex; }
+  .banner { left: 0; }
+  .main, .app.side-mini .main { padding: 28px 20px 48px; }
   .page-title h1 { font-size: 36px; }
   .hero-text h1 { font-size: 34px; }
 }
@@ -406,5 +459,6 @@ textarea.input { height: auto; padding: 12px 14px; resize: none; line-height: 1.
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .toast { transition: none; }
+  .toast, .backdrop, .card-cover, .hero-cover, .round-btn, .art-edit, .card .icon-btn,
+  .app.side-anim .sidebar, .app.side-anim .main, .app.side-anim .side-full, .app.side-anim .side-rail { transition: none !important; }
 }
