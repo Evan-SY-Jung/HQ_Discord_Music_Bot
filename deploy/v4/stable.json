@@ -29,8 +29,8 @@
       "sha256": "f75855cb57ac0f2aa74e356331c31a60434057977ff28be4f67cad52d0b3a479"
     },
     "hqbot/web/static/app.css": {
-      "commit": "4969fc0780425813952a7412ab5bc468d782e3f8",
-      "sha256": "db684ac69450dff9a2f526022e9144f006cdbb24878e56280720e8532b92efe5"
+      "commit": "5c88a859e9ffd9dc01fb85c1f46306c624f95a19",
+      "sha256": "a7c96527525660214978957858b6d8956dc3ae6ef90a052595f12e35bce24caa"
     },
     "hqbot/web/static/app.js": {
       "commit": "4969fc0780425813952a7412ab5bc468d782e3f8",
@@ -38,5 +38,5 @@
     }
   },
   "schema": 1,
-  "version": "4.2.0"
+  "version": "4.2.1"
 }
