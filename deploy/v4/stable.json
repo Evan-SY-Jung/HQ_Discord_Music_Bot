@@ -23,8 +23,20 @@
     "hqbot/voice_recovery.py": {
       "commit": "f634ad3eb7a73395fc8c9f1aa828f677760ee2c4",
       "sha256": "9202a7894696c6fbf255f657dc3c9a595f9fd2ea4b75a5bde524566aaa0a0018"
+    },
+    "hqbot/web/app.py": {
+      "commit": "4969fc0780425813952a7412ab5bc468d782e3f8",
+      "sha256": "f75855cb57ac0f2aa74e356331c31a60434057977ff28be4f67cad52d0b3a479"
+    },
+    "hqbot/web/static/app.css": {
+      "commit": "4969fc0780425813952a7412ab5bc468d782e3f8",
+      "sha256": "db684ac69450dff9a2f526022e9144f006cdbb24878e56280720e8532b92efe5"
+    },
+    "hqbot/web/static/app.js": {
+      "commit": "4969fc0780425813952a7412ab5bc468d782e3f8",
+      "sha256": "5ce04969b56d65ea878fb1941658cd7e9fc701a2dd105a66b5e9eaa4f5575fbf"
     }
   },
   "schema": 1,
-  "version": "4.1.0"
+  "version": "4.2.0"
 }
