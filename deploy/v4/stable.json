@@ -8,6 +8,10 @@
       "commit": "f634ad3eb7a73395fc8c9f1aa828f677760ee2c4",
       "sha256": "e68c1d47c5883d5df703c82cc9e2ca7b3341fdaf9b5780876e4c80a63d494544"
     },
+    "hqbot/ovh_guard.py": {
+      "commit": "d5cec561a578328d396916d3b76d443fd2858ad1",
+      "sha256": "5df921d3fb728387d2946e8eaca57eafa713ba00611bb819e6a5f2ae8375b2ef"
+    },
     "hqbot/player.py": {
       "commit": "f634ad3eb7a73395fc8c9f1aa828f677760ee2c4",
       "sha256": "014b26ff4e4f1863ab01c80295d3e4888f48adca8e153e3156d043bc4cf5b17d"
@@ -17,16 +21,16 @@
       "sha256": "dada319abc49851b1fc25cc7b5448df84047dff1fbaf1c51f0c2ec296825c2a0"
     },
     "hqbot/update_status.py": {
-      "commit": "70fb0e6ae52ed932cba388c92ef03f9df0e8aaf2",
-      "sha256": "dd29fbb4ee3bb7505b629112d1e040852f39002a40ae00fecc9a66e94eaddc72"
+      "commit": "d5cec561a578328d396916d3b76d443fd2858ad1",
+      "sha256": "ad29fa9db99f5cb5e1f4242476b269f45158b498768b1d735361aac934da4e33"
     },
     "hqbot/voice_recovery.py": {
       "commit": "f634ad3eb7a73395fc8c9f1aa828f677760ee2c4",
       "sha256": "9202a7894696c6fbf255f657dc3c9a595f9fd2ea4b75a5bde524566aaa0a0018"
     },
     "hqbot/web/app.py": {
-      "commit": "2e96caea357422bd5583e5e40c184a299f1996df",
-      "sha256": "c6d75178223d6a3797fea8998282c36616c427adee80246fa644d8ac1bdbfb46"
+      "commit": "d5cec561a578328d396916d3b76d443fd2858ad1",
+      "sha256": "708d82354273ca78893855cea9688521ad1e4ce1ef75b3fa894618d1bafc6d36"
     },
     "hqbot/web/search.py": {
       "commit": "2e96caea357422bd5583e5e40c184a299f1996df",
@@ -42,5 +46,5 @@
     }
   },
   "schema": 1,
-  "version": "4.3.0"
+  "version": "4.3.1"
 }
