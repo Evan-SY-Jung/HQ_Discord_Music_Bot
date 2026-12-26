@@ -20,27 +20,31 @@ from aiohttp import web
 from yarl import URL
 
 from ..models import Track
-from ..store import (
-    PLAYLIST_DESCRIPTION_MAX,
-    PLAYLIST_NAME_MAX,
-    PLAYLIST_TRACK_MAX,
-    Playlist,
-    PlaylistConflict,
-    PlaylistError,
-    PlaylistForbidden,
-    PlaylistNameTaken,
-    PlaylistNotFound,
-    WebSession,
-)
+from .. import store as storage
+from ..store import Playlist, PlaylistError, WebSession
 from .discord_oauth import DiscordOAuth, OAuthError, avatar_url
 from .search import KINDS, MusicSearch, SearchFailed, TooManySearches, clean_query
 
 if TYPE_CHECKING:
     from ..bot import HQBot
 
+# Some v4 installations have the original read-only dashboard store.
+# Never import or register editing APIs on those deployments.
+READ_ONLY = not hasattr(storage, "PLAYLIST_DESCRIPTION_MAX")
+if not READ_ONLY:
+    from ..store import (
+        PLAYLIST_DESCRIPTION_MAX, PLAYLIST_NAME_MAX, PLAYLIST_TRACK_MAX,
+        PlaylistConflict, PlaylistForbidden, PlaylistNameTaken, PlaylistNotFound,
+    )
+
 log = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).parent / "static"
+if READ_ONLY:
+    # The v4 runner stages into /tmp. Keep the installed base image's UI.
+    base_static = Path("/app/hqbot/web/static")
+    if (base_static / "index.html").is_file():
+        STATIC_DIR = base_static
 # 로그인 버튼에 넣을 디스코드 아이콘. 디스코드가 배포하는 공식 파일을 이 자리에 두면 버튼에 나타난다.
 DISCORD_MARK = STATIC_DIR / "discord-mark.svg"
 SESSION_COOKIE = "hq_session"
@@ -137,7 +141,8 @@ class Dashboard:
         parts = urlsplit(bot.config.dashboard_url or "")
         self.origin = f"{parts.scheme}://{parts.netloc}"
         self.covers_dir = Path(bot.config.data_dir) / "covers"
-        self.sweep_covers()
+        if not READ_ONLY:
+            self.sweep_covers()
 
     # ------------------------------------------------------------- helpers
 
@@ -180,7 +185,7 @@ class Dashboard:
     def playlist_json(self, playlist: Playlist, viewer: WebSession, covers: list[str]) -> dict[str, Any]:
         return {
             "id": playlist.id,
-            "code": playlist_code(playlist.guild_id, playlist.id),
+            **({} if READ_ONLY else {"code": playlist_code(playlist.guild_id, playlist.id)}),
             "name": playlist.name,
             "description": playlist.description,
             "owner": {"id": str(playlist.owner_id), "name": playlist.owner_name},
@@ -191,7 +196,7 @@ class Dashboard:
             "likes": playlist.likes,
             "dislikes": playlist.dislikes,
             "covers": covers,
-            "cover": f"/covers/{playlist.cover}" if playlist.cover else None,
+            **({} if READ_ONLY else {"cover": f"/covers/{playlist.cover}" if playlist.cover else None}),
         }
 
     @staticmethod
@@ -203,7 +208,7 @@ class Dashboard:
             "duration": track.duration,
             "thumbnail": track.thumbnail,
             "url": track.url,
-            "video_id": track.video_id,
+            **({} if READ_ONLY else {"video_id": track.video_id}),
         }
 
     # -------------------------------------------------------------- pages
@@ -286,7 +291,8 @@ class Dashboard:
         _, session = await self.session(request)
         if session is None:
             return web.json_response(
-                {"logged_in": False, "guild": self.guild_info(), "discord_mark": DISCORD_MARK.is_file()}
+                {"logged_in": False, "guild": self.guild_info(),
+                 **({} if READ_ONLY else {"discord_mark": DISCORD_MARK.is_file()})}
             )
         return web.json_response(
             {
@@ -621,27 +627,28 @@ def create_app(
 
     app = web.Application(middlewares=[security_middleware(dashboard.origin)], client_max_size=MAX_BODY_BYTES)
     app.router.add_get("/", dashboard.index)
-    app.router.add_get("/library", dashboard.index)
-    app.router.add_get("/playlist", dashboard.index)
-    app.router.add_get("/search", dashboard.index)
-    app.router.add_get("/mine", dashboard.old_library)
-    app.router.add_get("/playlist/{playlist_id:\\d{1,15}}", dashboard.old_playlist)
-    app.router.add_get("/covers/{name}", dashboard.cover_file)
     app.router.add_get("/auth/login", dashboard.login)
     app.router.add_get("/auth/callback", dashboard.callback)
     app.router.add_post("/auth/logout", dashboard.logout)
     app.router.add_get("/api/me", dashboard.me)
     app.router.add_get("/api/playlists", dashboard.playlists)
-    app.router.add_post("/api/playlists", dashboard.create_playlist)
     app.router.add_get("/api/playlists/{playlist_id}", dashboard.playlist)
-    app.router.add_patch("/api/playlists/{playlist_id}", dashboard.update_playlist)
-    app.router.add_delete("/api/playlists/{playlist_id}", dashboard.delete_playlist)
-    app.router.add_post("/api/playlists/{playlist_id}/tracks", dashboard.add_track)
-    app.router.add_delete("/api/playlists/{playlist_id}/tracks/{position}", dashboard.remove_track)
-    app.router.add_get("/api/search", dashboard.search)
-    app.router.add_get("/api/search/suggest", dashboard.suggest)
-    app.router.add_get("/api/my-tracks", dashboard.my_tracks)
-    app.router.add_put("/api/playlists/{playlist_id}/cover", dashboard.upload_cover)
-    app.router.add_delete("/api/playlists/{playlist_id}/cover", dashboard.reset_cover)
+    if not READ_ONLY:
+        app.router.add_get("/library", dashboard.index)
+        app.router.add_get("/playlist", dashboard.index)
+        app.router.add_get("/search", dashboard.index)
+        app.router.add_get("/mine", dashboard.old_library)
+        app.router.add_get("/playlist/{playlist_id:\\d{1,15}}", dashboard.old_playlist)
+        app.router.add_get("/covers/{name}", dashboard.cover_file)
+        app.router.add_post("/api/playlists", dashboard.create_playlist)
+        app.router.add_patch("/api/playlists/{playlist_id}", dashboard.update_playlist)
+        app.router.add_delete("/api/playlists/{playlist_id}", dashboard.delete_playlist)
+        app.router.add_post("/api/playlists/{playlist_id}/tracks", dashboard.add_track)
+        app.router.add_delete("/api/playlists/{playlist_id}/tracks/{position}", dashboard.remove_track)
+        app.router.add_get("/api/search", dashboard.search)
+        app.router.add_get("/api/search/suggest", dashboard.suggest)
+        app.router.add_get("/api/my-tracks", dashboard.my_tracks)
+        app.router.add_put("/api/playlists/{playlist_id}/cover", dashboard.upload_cover)
+        app.router.add_delete("/api/playlists/{playlist_id}/cover", dashboard.reset_cover)
     app.router.add_static("/static/", STATIC_DIR, append_version=True)
     return app

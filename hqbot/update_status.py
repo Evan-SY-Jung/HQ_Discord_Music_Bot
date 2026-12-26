@@ -61,11 +61,22 @@ class ReleaseStatus(commands.Cog):
         self.db.row_factory = sqlite3.Row
         self.retry = {}
         self.task = None
+        self.guard = self.guard_task = None
 
     async def cog_load(self):
         self.task = asyncio.create_task(self.monitor())
+        cfg = getattr(self.bot, "config", None)
+        if (getattr(cfg, "youtube_chrome_audio", False) and cfg.route_order == ("proxy",)
+                and cfg.ytdlp_proxy):
+            from .ovh_guard import HostGuard
+            self.guard = HostGuard(self.bot)
+            self.guard_task = asyncio.create_task(self.guard.run())
 
     async def cog_unload(self):
+        if self.guard_task:
+            self.guard_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.guard_task
         if self.task:
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -113,6 +124,8 @@ class ReleaseStatus(commands.Cog):
             try:
                 diag = self.bot.get_cog("AuthLog")
                 if diag and self.bot.is_ready() and self.enabled.exists():
+                    if self.guard:
+                        await self.guard.send()
                     self.distribute(diag)
                     for guild in self.bot.guilds:
                         if not guild.unavailable:
@@ -129,6 +142,8 @@ class ReleaseStatus(commands.Cog):
         info = dict(self.db.execute("SELECT k,v FROM state"))
         state = "paused" if info.get("paused") == "1" and not info.get("manual") else info.get("phase")
         lines = [f"실행 버전 {self.version}", STATES.get(state, "상태 확인 중")]
+        if self.guard:
+            lines.extend(self.guard.summary())
         if info.get("pending"):
             lines.append("대상 버전 " + safe_version(info["pending"]))
         if info.get("checked", "").isdigit():
